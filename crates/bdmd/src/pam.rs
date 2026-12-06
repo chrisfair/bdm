@@ -119,6 +119,57 @@ pub struct PamSession {
 unsafe impl Send for PamSession {}
 
 impl PamSession {
+    /// Verify username/password credentials via PAM (pam_authenticate + pam_acct_mgmt)
+    /// without establishing credentials or opening a session. Used by the parent daemon
+    /// for instant auth feedback while keeping the parent's loginuid/logind session untouched.
+    pub fn verify_credentials(
+        service: &str,
+        username: &str,
+        password: &str,
+        tty: &str,
+    ) -> Result<(), String> {
+        let c_service = CString::new(service).map_err(|_| "invalid PAM service name")?;
+        let c_user = CString::new(username).map_err(|_| "invalid username")?;
+        let c_pass = CString::new(password).map_err(|_| "invalid password")?;
+
+        let mut conv_data = Box::new(ConvData { password: c_pass });
+        let conv = PamConv {
+            conv: pam_conversation,
+            appdata_ptr: (&mut *conv_data as *mut ConvData) as *mut c_void,
+        };
+
+        let mut handle: *mut PamHandle = ptr::null_mut();
+        let rc = unsafe { pam_start(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut handle) };
+        if rc != PAM_SUCCESS || handle.is_null() {
+            return Err(format!("pam_start failed (code {rc})"));
+        }
+
+        let sess = Self {
+            handle,
+            session_open: false,
+            cred_established: false,
+            _conv_data: conv_data,
+        };
+
+        if let Ok(c_tty) = CString::new(tty) {
+            unsafe {
+                let _ = pam_set_item(sess.handle, PAM_TTY, c_tty.as_ptr() as *const c_void);
+            }
+        }
+
+        let rc = unsafe { pam_authenticate(sess.handle, 0) };
+        if rc != PAM_SUCCESS {
+            return Err(sess.strerror(rc));
+        }
+
+        let rc = unsafe { pam_acct_mgmt(sess.handle, 0) };
+        if rc != PAM_SUCCESS {
+            return Err(sess.strerror(rc));
+        }
+
+        Ok(())
+    }
+
     /// Authenticate a user and establish credentials without opening the PAM
     /// session yet, so the greeter session can close cleanly before the user
     /// session claims the VT in systemd-logind.

@@ -34,7 +34,7 @@ unsafe fn attach_controlling_tty(tty_cstr: &CString, uid: u32, gid: u32) {
         libc::setsid();
         let fd = libc::open(tty_cstr.as_ptr(), libc::O_RDWR);
         if fd >= 0 {
-            let _ = libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 0);
+            let _ = libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 1);
             let _ = libc::fchown(fd, uid, gid);
             let _ = libc::dup2(fd, 0);
             if fd > 2 {

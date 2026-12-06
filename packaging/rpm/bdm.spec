@@ -1,5 +1,5 @@
 Name:           bdm
-Version:        0.1.4
+Version:        0.1.5
 Release:        1%{?dist}
 Summary:        Best Display Manager (GTK4/Wayland/X11 with Lua plugins)
 License:        GPL-3.0-or-later
