@@ -43,10 +43,9 @@ return {
             safe_for_work = true,
             -- "wallpaper" (Wayland background layer-shell) or "saver"
             mode = "wallpaper",
-            -- Screensaver IDs to display/cycle on the login screen.
+            -- Screensaver IDs to display/cycle across monitors on the login screen.
             -- Leave empty `{}` to use wscreensavers' work-friendly default pool.
-            -- Examples: { "glmatrix", "flurry", "pipes3d", "starwars", "boing" }
-            savers = {},
+            savers = { "bughouse3d", "surface3d", "hyperdimension" },
             -- Optional per-monitor overrides (connector name -> saver ID):
             -- per_monitor = {
             --     ["HDMI-A-1"] = "glmatrix",

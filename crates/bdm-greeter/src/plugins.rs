@@ -397,4 +397,63 @@ end)
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn write_config_json_respects_preview_and_omits_empty_maps() {
+        let dir = std::env::temp_dir().join("bdm_write_json_test");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        let plugin_path = dir.join("writer.lua");
+        fs::write(
+            &plugin_path,
+            r#"
+bdm.on_init(function()
+    local c = bdm.plugin_config("writer")
+    local ok, err = bdm.write_config_json("wscreensavers/config.json", {
+        wallpaperMode = "per-monitor",
+        enabledSavers = c.savers,
+        safeForWork = true,
+    })
+    assert(ok, tostring(err))
+end)
+"#,
+        )
+        .unwrap();
+
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &dir);
+        }
+
+        let mut cfg = Config::default();
+        cfg.greeter.plugin_dirs = vec![dir.to_string_lossy().into_owned()];
+        cfg.greeter.enabled_plugins = vec!["writer".into()];
+        cfg.plugins.insert(
+            "writer".into(),
+            serde_json::json!({
+                "savers": ["bughouse3d", "surface3d", "hyperdimension"],
+            }),
+        );
+
+        let host = PluginHost::new(&cfg, false).unwrap();
+        host.emit_init();
+
+        let out_path = dir.join("wscreensavers/config.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(parsed["wallpaperMode"], "per-monitor");
+        assert_eq!(parsed["enabledSavers"][0], "bughouse3d");
+        assert_eq!(parsed["enabledSavers"][1], "surface3d");
+        assert_eq!(parsed["enabledSavers"][2], "hyperdimension");
+        assert!(parsed.get("wallpaperPerMonitor").is_none());
+
+        unsafe {
+            if let Some(v) = prev_xdg {
+                std::env::set_var("XDG_CONFIG_HOME", v);
+            } else {
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

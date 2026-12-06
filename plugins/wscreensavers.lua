@@ -5,8 +5,8 @@
 -- Configured via `plugins.wscreensavers` in /etc/bdm/config.lua:
 --   safe_for_work      = true          -- blocks NSFW / rude / drug-themed savers
 --   mode               = "wallpaper"   -- "wallpaper" or "saver"
---   savers             = { "glmatrix", "flurry", "pipes3d" }
---   per_monitor        = { ["HDMI-A-1"] = "glmatrix", ["DP-2"] = "pipes3d" }
+--   savers             = { "bughouse3d", "surface3d", "hyperdimension" }
+--   per_monitor        = { ["HDMI-A-1"] = "bughouse3d", ["DP-3"] = "surface3d", ["DP-2"] = "hyperdimension" }
 --   cycle_interval_sec = 300           -- rotate through `savers` every N seconds (0 disables)
 --   random             = true          -- randomize order when cycling
 --   saver_id           = ""            -- single saver fallback when `savers` is empty
@@ -82,7 +82,7 @@ bdm.on_init(function()
     end
 
     -- Sync greeter's wscreensavers/config.json so multi-saver rotation, per-monitor
-    -- overrides, and SFW filtering take effect natively in wscreensavers.
+    -- distinct assignment, and SFW filtering take effect natively in wscreensavers.
     local cycle_sec = tonumber(cfg.cycle_interval_sec) or 300
     local cycle_min = 0
     if cycle_sec > 0 then
@@ -94,13 +94,19 @@ bdm.on_init(function()
         ws_mode = "cycle"
     end
     local wallpaper_saver = "random"
-    if #savers == 1 then
+    local wallpaper_mode = "per-monitor"
+    if has_per_monitor then
+        wallpaper_mode = "per-monitor"
+    elseif #savers == 1 then
         ws_mode = "single"
+        wallpaper_mode = "single"
         wallpaper_saver = savers[1]
     elseif #savers > 1 then
+        wallpaper_mode = "per-monitor"
         wallpaper_saver = "random"
     elseif saver_id ~= "" then
         ws_mode = "single"
+        wallpaper_mode = "single"
         wallpaper_saver = saver_id
     end
 
@@ -108,14 +114,19 @@ bdm.on_init(function()
         mode = ws_mode,
         selectedSaver = (#savers >= 1 and savers[1]) or (saver_id ~= "" and saver_id or "glmatrix"),
         cycleTimeoutMinutes = cycle_min,
-        wallpaperMode = has_per_monitor and "per-monitor" or "single",
+        wallpaperMode = wallpaper_mode,
         wallpaperEnabled = true,
         wallpaperSaver = wallpaper_saver,
-        wallpaperPerMonitor = per_monitor,
-        enabledSavers = savers,
         safeForWork = safe_for_work,
         dpmsOffMinutes = 0, -- Managed centrally by BDM's greeter.blackout_timeout_sec
     }
+    -- Only include non-empty collections so Lua `{}` never serializes as `[]` for a Go map.
+    if #savers > 0 then
+        ws_cfg.enabledSavers = savers
+    end
+    if has_per_monitor then
+        ws_cfg.wallpaperPerMonitor = per_monitor
+    end
 
     if not bdm.is_preview() then
         local wok, werr = bdm.write_config_json("wscreensavers/config.json", ws_cfg)
