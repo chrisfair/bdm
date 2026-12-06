@@ -3,6 +3,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
 
 const PAM_SUCCESS: c_int = 0;
+const PAM_TTY: c_int = 3;
 const PAM_PROMPT_ECHO_OFF: c_int = 1;
 const PAM_PROMPT_ECHO_ON: c_int = 2;
 const PAM_ERROR_MSG: c_int = 3;
@@ -57,6 +58,7 @@ unsafe extern "C" {
     fn pam_close_session(pamh: *mut PamHandle, flags: c_int) -> c_int;
     fn pam_putenv(pamh: *mut PamHandle, name_value: *const c_char) -> c_int;
     fn pam_getenvlist(pamh: *mut PamHandle) -> *mut *mut c_char;
+    fn pam_set_item(pamh: *mut PamHandle, item_type: c_int, item: *const c_void) -> c_int;
     fn pam_strerror(pamh: *mut PamHandle, errnum: c_int) -> *const c_char;
 }
 
@@ -117,10 +119,14 @@ pub struct PamSession {
 unsafe impl Send for PamSession {}
 
 impl PamSession {
+    /// Authenticate a user and establish credentials without opening the PAM
+    /// session yet, so the greeter session can close cleanly before the user
+    /// session claims the VT in systemd-logind.
     pub fn authenticate(
         service: &str,
         username: &str,
         password: &str,
+        tty: &str,
         env_vars: &[(&str, &str)],
     ) -> Result<Self, String> {
         let c_service = CString::new(service).map_err(|_| "invalid PAM service name")?;
@@ -146,6 +152,12 @@ impl PamSession {
             _conv_data: conv_data,
         };
 
+        if let Ok(c_tty) = CString::new(tty) {
+            unsafe {
+                let _ = pam_set_item(sess.handle, PAM_TTY, c_tty.as_ptr() as *const c_void);
+            }
+        }
+
         for (k, v) in env_vars {
             if let Ok(kv) = CString::new(format!("{k}={v}")) {
                 unsafe {
@@ -169,6 +181,72 @@ impl PamSession {
             return Err(sess.strerror(rc));
         }
         sess.cred_established = true;
+
+        Ok(sess)
+    }
+
+    /// Open the PAM session (triggers pam_systemd / logind seat & runtime dir).
+    pub fn open_session(&mut self) -> Result<(), String> {
+        if self.session_open {
+            return Ok(());
+        }
+        let rc = unsafe { pam_open_session(self.handle, 0) };
+        if rc != PAM_SUCCESS {
+            return Err(self.strerror(rc));
+        }
+        self.session_open = true;
+        Ok(())
+    }
+
+    /// Open a non-interactive PAM session for the unprivileged greeter user so
+    /// systemd-logind creates /run/user/<greeter_uid> and grants seat0 DRM/input.
+    pub fn open_greeter_session(
+        service: &str,
+        username: &str,
+        tty: &str,
+        env_vars: &[(&str, &str)],
+    ) -> Result<Self, String> {
+        let c_service = CString::new(service).map_err(|_| "invalid PAM service name")?;
+        let c_user = CString::new(username).map_err(|_| "invalid greeter username")?;
+        let c_pass = CString::new("").unwrap();
+
+        let mut conv_data = Box::new(ConvData { password: c_pass });
+        let conv = PamConv {
+            conv: pam_conversation,
+            appdata_ptr: (&mut *conv_data as *mut ConvData) as *mut c_void,
+        };
+
+        let mut handle: *mut PamHandle = ptr::null_mut();
+        let rc = unsafe { pam_start(c_service.as_ptr(), c_user.as_ptr(), &conv, &mut handle) };
+        if rc != PAM_SUCCESS || handle.is_null() {
+            return Err(format!("pam_start(greeter) failed (code {rc})"));
+        }
+
+        let mut sess = Self {
+            handle,
+            session_open: false,
+            cred_established: false,
+            _conv_data: conv_data,
+        };
+
+        if let Ok(c_tty) = CString::new(tty) {
+            unsafe {
+                let _ = pam_set_item(sess.handle, PAM_TTY, c_tty.as_ptr() as *const c_void);
+            }
+        }
+
+        for (k, v) in env_vars {
+            if let Ok(kv) = CString::new(format!("{k}={v}")) {
+                unsafe {
+                    let _ = pam_putenv(sess.handle, kv.as_ptr());
+                }
+            }
+        }
+
+        let rc = unsafe { pam_setcred(sess.handle, PAM_ESTABLISH_CRED) };
+        if rc == PAM_SUCCESS {
+            sess.cred_established = true;
+        }
 
         let rc = unsafe { pam_open_session(sess.handle, 0) };
         if rc != PAM_SUCCESS {

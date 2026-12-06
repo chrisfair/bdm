@@ -10,7 +10,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -97,6 +97,7 @@ fn handle_client(
                     SessionKind::X11 => "x11",
                 };
                 let vt_str = cfg.daemon.vt.to_string();
+                let tty_path = format!("/dev/tty{}", cfg.daemon.vt);
                 let pam_env = [
                     ("XDG_SESSION_TYPE", stype),
                     ("XDG_SESSION_CLASS", "user"),
@@ -108,6 +109,7 @@ fn handle_client(
                     &cfg.daemon.pam_service,
                     &user.username,
                     &password,
+                    &tty_path,
                     &pam_env,
                 ) {
                     Ok(pam_sess) => {
@@ -136,21 +138,6 @@ fn handle_client(
             break;
         }
     }
-}
-
-fn spawn_greeter_compositor(cfg: &Config) -> Result<Child, String> {
-    let args = cfg.compositor.resolved_command();
-    let mut cmd = Command::new(&args[0]);
-    if args.len() > 1 {
-        cmd.args(&args[1..]);
-    }
-    cmd.env("BDM_SOCKET", &cfg.daemon.socket_path)
-        .env("XDG_SESSION_TYPE", "wayland")
-        .env("XDG_SESSION_CLASS", "greeter")
-        .env("XDG_SEAT", "seat0")
-        .env("XDG_VTNR", cfg.daemon.vt.to_string());
-    cmd.spawn()
-        .map_err(|e| format!("failed to spawn greeter compositor '{}': {}", args[0], e))
 }
 
 fn main() {
@@ -193,21 +180,56 @@ fn main() {
         }
     });
 
-    // Main supervising loop: keeps greeter alive and seamlessly transitions into user sessions.
+    let vt_str = cfg.daemon.vt.to_string();
+    let tty_path = format!("/dev/tty{}", cfg.daemon.vt);
+
+    // Main supervising loop: keeps greeter alive and transitions VT ownership cleanly into user sessions.
     loop {
-        match spawn_greeter_compositor(&cfg) {
+        let greeter_pam_env = [
+            ("XDG_SESSION_TYPE", "wayland"),
+            ("XDG_SESSION_CLASS", "greeter"),
+            ("XDG_SEAT", "seat0"),
+            ("XDG_VTNR", vt_str.as_str()),
+        ];
+        let greeter_pam = match pam::PamSession::open_greeter_session(
+            &cfg.daemon.pam_service,
+            &cfg.daemon.greeter_user,
+            &tty_path,
+            &greeter_pam_env,
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("bdmd: greeter PAM session failed ({e}), continuing without PAM env");
+                None
+            }
+        };
+        let greeter_env = greeter_pam
+            .as_ref()
+            .map(|p| p.env_list())
+            .unwrap_or_default();
+
+        match session::spawn_greeter_compositor(&cfg, &greeter_env) {
             Ok(mut greeter_child) => {
                 let _ = greeter_child.wait();
             }
             Err(e) => {
                 eprintln!("bdmd: {e}");
+                drop(greeter_pam);
                 thread::sleep(Duration::from_millis(cfg.daemon.restart_delay_ms.max(500)));
                 continue;
             }
         }
 
+        // Release the greeter logind session on the VT before opening the user session.
+        drop(greeter_pam);
+
         let next = pending.lock().unwrap().take();
-        if let Some(launch) = next {
+        if let Some(mut launch) = next {
+            if let Err(e) = launch.pam.open_session() {
+                eprintln!("bdmd: failed to open user PAM session: {e}");
+                drop(launch.pam);
+                continue;
+            }
             let pam_env = launch.pam.env_list();
             match session::spawn_user_session(
                 &launch.user,
@@ -222,7 +244,7 @@ fn main() {
                     eprintln!("bdmd: session launch failed: {e}");
                 }
             }
-            // Drop PAM session cleanly after the user logs out, then return to greeter.
+            // Close the user PAM session cleanly after logout, then return to greeter.
             drop(launch.pam);
         } else {
             // Greeter exited without authenticating (e.g. crashed) — brief backoff and restart.
