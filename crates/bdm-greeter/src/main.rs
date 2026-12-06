@@ -110,6 +110,7 @@ fn main() {
 
     let app = Application::builder()
         .application_id("org.bdm.greeter")
+        .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
     let cfg_rc = Rc::new(cfg);
@@ -146,6 +147,8 @@ fn main() {
             .build();
         login_win.add_css_class("bdm-window");
 
+        let active_mon_conn: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
         if layer_shell_ok {
             login_win.init_layer_shell();
             login_win.set_layer(Layer::Overlay);
@@ -157,6 +160,7 @@ fn main() {
                     .connector()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "monitor-0".into());
+                *active_mon_conn.borrow_mut() = Some(conn.clone());
                 let geo = first_mon.geometry();
                 host_activate
                     .borrow()
@@ -382,14 +386,24 @@ fn main() {
 
                 let motion = EventControllerMotion::new();
                 let login_ref = login_win.clone();
+                let pass_ref = pass_entry.clone();
                 let host_ref = Rc::clone(&host_activate);
+                let active_ref = Rc::clone(&active_mon_conn);
                 let mon_ref = mon.clone();
                 motion.connect_enter(move |_, _, _| {
-                    login_ref.set_monitor(Some(&mon_ref));
                     let conn = mon_ref
                         .connector()
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "monitor".into());
+                    if active_ref.borrow().as_deref() == Some(conn.as_str()) {
+                        return;
+                    }
+                    *active_ref.borrow_mut() = Some(conn.clone());
+                    // Wayland zwlr_layer_surface_v1 requires unmapping before changing output.
+                    login_ref.set_visible(false);
+                    login_ref.set_monitor(Some(&mon_ref));
+                    login_ref.present();
+                    pass_ref.grab_focus();
                     let geo = mon_ref.geometry();
                     host_ref
                         .borrow()

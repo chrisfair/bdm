@@ -31,6 +31,7 @@ EOF
 cat > "$STAGE/DEBIAN/conffiles" <<EOF
 /etc/bdm/config.toml
 /etc/bdm/greeter-hyprland.conf
+/etc/bdm/greeter-hyprland.lua
 /etc/pam.d/bdm
 EOF
 

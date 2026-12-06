@@ -1,0 +1,18 @@
+-- Minimal Hyprland Lua config for hosting bdm-greeter on the login VT.
+hl.monitor({ output = "", mode = "preferred", position = "auto", scale = "1" })
+
+hl.config({
+    misc = {
+        disable_hyprland_logo = true,
+        disable_splash_rendering = true,
+        force_default_wallpaper = 0,
+    },
+    input = {
+        follow_mouse = 1,
+        numlock_by_default = true,
+    },
+})
+
+hl.on("hyprland.start", function()
+    hl.exec_cmd("/usr/local/bin/bdm-greeter; hyprctl dispatch exit")
+end)

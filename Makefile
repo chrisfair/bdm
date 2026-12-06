@@ -26,6 +26,9 @@ install: release
 	sed 's|/usr/local/bin|$(PREFIX)/bin|g' config/greeter-hyprland.conf > /tmp/bdm-greeter-hyprland.conf
 	install -Dm644 /tmp/bdm-greeter-hyprland.conf "$(DESTDIR)$(SYSCONFDIR)/bdm/greeter-hyprland.conf"
 	rm -f /tmp/bdm-greeter-hyprland.conf
+	sed 's|/usr/local/bin|$(PREFIX)/bin|g' config/greeter-hyprland.lua > /tmp/bdm-greeter-hyprland.lua
+	install -Dm644 /tmp/bdm-greeter-hyprland.lua "$(DESTDIR)$(SYSCONFDIR)/bdm/greeter-hyprland.lua"
+	rm -f /tmp/bdm-greeter-hyprland.lua
 	install -Dm644 config/bdm.pam "$(DESTDIR)$(SYSCONFDIR)/pam.d/bdm"
 	sed 's|/usr/local/bin|$(PREFIX)/bin|g' systemd/bdm.service > /tmp/bdm.service
 	install -Dm644 /tmp/bdm.service "$(DESTDIR)/usr/lib/systemd/system/bdm.service"

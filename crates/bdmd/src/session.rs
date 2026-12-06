@@ -1,7 +1,7 @@
 use bdm_core::config::Config;
 use bdm_core::sessions::{SessionEntry, SessionKind};
 use bdm_core::users::UserEntry;
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 
@@ -9,7 +9,6 @@ struct SystemAccount {
     username: String,
     uid: u32,
     gid: u32,
-    home: String,
 }
 
 fn lookup_account(username: &str) -> Result<SystemAccount, String> {
@@ -19,22 +18,17 @@ fn lookup_account(username: &str) -> Result<SystemAccount, String> {
         if pw.is_null() {
             return Err(format!("account '{username}' not found in /etc/passwd"));
         }
-        let home = if (*pw).pw_dir.is_null() {
-            "/".to_string()
-        } else {
-            CStr::from_ptr((*pw).pw_dir).to_string_lossy().into_owned()
-        };
         Ok(SystemAccount {
             username: username.to_string(),
             uid: (*pw).pw_uid,
             gid: (*pw).pw_gid,
-            home,
         })
     }
 }
 
 /// Attach /dev/tty<vt> as the controlling terminal for the new session leader
 /// and transfer ownership to uid:gid before dropping privileges.
+/// Leaves stdout/stderr attached to systemd's journal for diagnostics.
 unsafe fn attach_controlling_tty(tty_cstr: &CString, uid: u32, gid: u32) {
     unsafe {
         libc::setsid();
@@ -43,13 +37,40 @@ unsafe fn attach_controlling_tty(tty_cstr: &CString, uid: u32, gid: u32) {
             let _ = libc::ioctl(fd, libc::TIOCSCTTY as libc::c_ulong, 0);
             let _ = libc::fchown(fd, uid, gid);
             let _ = libc::dup2(fd, 0);
-            let _ = libc::dup2(fd, 1);
-            let _ = libc::dup2(fd, 2);
             if fd > 2 {
                 libc::close(fd);
             }
         }
     }
+}
+
+fn resolve_greeter_command(cfg: &Config) -> Vec<String> {
+    if cfg.compositor.command.is_some() || cfg.compositor.kind.to_lowercase() != "hyprland" {
+        return cfg.compositor.resolved_command();
+    }
+
+    let lua_cfg = "/etc/bdm/greeter-hyprland.lua";
+    if std::path::Path::new(lua_cfg).exists() {
+        if let Ok(out) = Command::new("Hyprland")
+            .args(["--verify-config", "-c", lua_cfg])
+            .output()
+        {
+            let combined = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            if combined.contains("config ok") {
+                return vec![
+                    "Hyprland".into(),
+                    "--config".into(),
+                    lua_cfg.into(),
+                ];
+            }
+        }
+    }
+
+    cfg.compositor.resolved_command()
 }
 
 /// Spawns the configured Wayland compositor hosting bdm-greeter under the
@@ -58,11 +79,21 @@ pub fn spawn_greeter_compositor(
     cfg: &Config,
     pam_env: &[(String, String)],
 ) -> Result<Child, String> {
-    let args = cfg.compositor.resolved_command();
+    let args = resolve_greeter_command(cfg);
     let acct = lookup_account(&cfg.daemon.greeter_user)?;
     let vt = cfg.daemon.vt;
     let tty_cstr = CString::new(format!("/dev/tty{vt}")).map_err(|_| "invalid tty path")?;
     let c_user = CString::new(acct.username.as_str()).map_err(|_| "invalid greeter username")?;
+
+    // Ensure greeter has a writable home directory for Hyprland/GTK/WebKit caches.
+    let greeter_home = "/var/lib/bdm/greeter";
+    let _ = std::fs::create_dir_all(greeter_home);
+    if let Ok(c_home) = CString::new(greeter_home) {
+        unsafe {
+            let _ = libc::chown(c_home.as_ptr(), acct.uid, acct.gid);
+            let _ = libc::chmod(c_home.as_ptr(), 0o700);
+        }
+    }
 
     let mut cmd = Command::new(&args[0]);
     if args.len() > 1 {
@@ -70,9 +101,13 @@ pub fn spawn_greeter_compositor(
     }
 
     cmd.env_clear()
-        .env("HOME", &acct.home)
+        .env("HOME", greeter_home)
+        .env("XDG_CONFIG_HOME", format!("{greeter_home}/.config"))
+        .env("XDG_CACHE_HOME", format!("{greeter_home}/.cache"))
+        .env("XDG_DATA_HOME", format!("{greeter_home}/.local/share"))
         .env("USER", &acct.username)
         .env("LOGNAME", &acct.username)
+        .env("SHELL", "/bin/sh")
         .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin")
         .env("BDM_SOCKET", &cfg.daemon.socket_path)
         .env("XDG_SESSION_TYPE", "wayland")
@@ -80,7 +115,7 @@ pub fn spawn_greeter_compositor(
         .env("XDG_SEAT", "seat0")
         .env("XDG_VTNR", vt.to_string())
         .env("XDG_RUNTIME_DIR", format!("/run/user/{}", acct.uid))
-        .current_dir(&acct.home);
+        .current_dir(greeter_home);
 
     for (k, v) in pam_env {
         cmd.env(k, v);
