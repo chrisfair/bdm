@@ -21,7 +21,7 @@ backup=(
     'etc/pam.d/bdm'
 )
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/chrisfair/${pkgname}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('f9387aa3cad4acfa6fce7ff1e5287b07753563ef0d963bd6a591568aeaf1c131')
+sha256sums=('3359930dd79415756f37177717875bc6c2289d515a991564cf98c1c28c2fc671')
 
 build() {
     cd "${srcdir}/${pkgname}-${pkgver}"
