@@ -1,5 +1,5 @@
 Name:           bdm
-Version:        0.1.6
+Version:        0.2.0
 Release:        1%{?dist}
 Summary:        Best Display Manager (GTK4/Wayland/X11 with Lua plugins)
 License:        GPL-3.0-or-later
@@ -39,7 +39,7 @@ make install PREFIX=/usr DESTDIR=%{buildroot}
 %doc README.md
 %{_bindir}/bdmd
 %{_bindir}/bdm-greeter
-%config(noreplace) %{_sysconfdir}/bdm/config.toml
+%config(noreplace) %{_sysconfdir}/bdm/config.lua
 %config(noreplace) %{_sysconfdir}/bdm/greeter-hyprland.conf
 %config(noreplace) %{_sysconfdir}/bdm/greeter-hyprland.lua
 %config(noreplace) %{_sysconfdir}/pam.d/bdm

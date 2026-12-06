@@ -1,4 +1,4 @@
-.TH BDMD 8 "December 2026" "BDM 0.1.6" "System Administration"
+.TH BDMD 8 "December 2026" "BDM 0.2.0" "System Administration"
 .SH NAME
 bdmd \- Best Display Manager root daemon
 .SH SYNOPSIS
@@ -11,10 +11,10 @@ is the privilege-separated root daemon for BDM (Best Display Manager).
 It manages the login virtual terminal, spawns and supervises the Wayland
 compositor running
 .BR bdm-greeter (1)
-under an unprivileged
+in an isolated greeter session worker under the unprivileged
 .I greeter
 account, authenticates users over PAM, and launches Wayland or X11 desktop
-sessions.
+sessions inside a dedicated session worker.
 .PP
 If the greeter compositor crashes or exits before a user authenticates,
 .B bdmd
@@ -24,8 +24,11 @@ so the login screen does not drop out from under the user.
 .SH OPTIONS
 .TP
 .BI \-\-config " PATH"
-Path to the TOML configuration file. Defaults to
-.IR /etc/bdm/config.toml .
+Path to the Lua (or legacy TOML) configuration file. Defaults to
+.I /etc/bdm/config.lua
+(falling back to
+.I /etc/bdm/config.toml
+if present).
 .SH SYSTEMD INTEGRATION
 .B bdmd
 ships with
@@ -46,12 +49,16 @@ sudo systemctl enable \-\-force bdm.service
 .RE
 .SH FILES
 .TP
-.I /etc/bdm/config.toml
-Main daemon, compositor, greeter, and plugin configuration.
+.I /etc/bdm/config.lua
+Primary Lua configuration file for daemon, compositor, greeter, blackout
+timeout, and plugins.
+.TP
+.I /etc/bdm/greeter-hyprland.lua
+Hyprland Lua configuration used on Hyprland 0.57+ when hosting
+.BR bdm-greeter (1).
 .TP
 .I /etc/bdm/greeter-hyprland.conf
-Default Hyprland configuration used when hosting
-.BR bdm-greeter (1).
+Classic Hyprland configuration used when Lua config is not active.
 .TP
 .I /etc/pam.d/bdm
 PAM service stack used for user authentication and session setup.

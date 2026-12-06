@@ -1,7 +1,11 @@
+use mlua::{Lua, LuaSerdeExt, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_LUA_CONFIG_PATH: &str = "/etc/bdm/config.lua";
+pub const DEFAULT_TOML_CONFIG_PATH: &str = "/etc/bdm/config.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Config {
@@ -12,7 +16,7 @@ pub struct Config {
     #[serde(default)]
     pub greeter: GreeterConfig,
     #[serde(default)]
-    pub plugins: HashMap<String, toml::Table>,
+    pub plugins: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +106,12 @@ pub struct GreeterConfig {
     pub remember_last_user: bool,
     #[serde(default = "default_true")]
     pub remember_last_session: bool,
+    /// Seconds of inactivity before blacking out / powering off the display (0 disables).
+    #[serde(default = "default_blackout_timeout_sec")]
+    pub blackout_timeout_sec: u64,
+    /// "dpms" (power off monitors via compositor DPMS, fallback to blank) or "blank" (black screen overlay).
+    #[serde(default = "default_blackout_mode")]
+    pub blackout_mode: String,
 }
 
 impl Default for GreeterConfig {
@@ -115,18 +125,69 @@ impl Default for GreeterConfig {
             show_power_buttons: true,
             remember_last_user: true,
             remember_last_session: true,
+            blackout_timeout_sec: default_blackout_timeout_sec(),
+            blackout_mode: default_blackout_mode(),
         }
     }
 }
 
 impl Config {
+    /// Returns `/etc/bdm/config.lua` if present, otherwise falls back to
+    /// `/etc/bdm/config.toml` for upgrades from earlier versions.
+    pub fn default_path() -> PathBuf {
+        let lua_path = PathBuf::from(DEFAULT_LUA_CONFIG_PATH);
+        if lua_path.exists() {
+            return lua_path;
+        }
+        let toml_path = PathBuf::from(DEFAULT_TOML_CONFIG_PATH);
+        if toml_path.exists() {
+            return toml_path;
+        }
+        lua_path
+    }
+
     pub fn load(path: &Path) -> Result<Self, String> {
-        if !path.exists() {
+        let resolved = if path.exists() {
+            path.to_path_buf()
+        } else if path == Path::new(DEFAULT_LUA_CONFIG_PATH)
+            && Path::new(DEFAULT_TOML_CONFIG_PATH).exists()
+        {
+            PathBuf::from(DEFAULT_TOML_CONFIG_PATH)
+        } else {
+            return Ok(Self::default());
+        };
+
+        let raw = fs::read_to_string(&resolved)
+            .map_err(|e| format!("failed to read {}: {}", resolved.display(), e))?;
+
+        let is_lua = resolved
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|ext| ext.eq_ignore_ascii_case("lua"))
+            .unwrap_or(false);
+
+        if is_lua {
+            Self::from_lua_str(&raw, &resolved.display().to_string())
+        } else {
+            toml::from_str(&raw)
+                .map_err(|e| format!("failed to parse {}: {}", resolved.display(), e))
+        }
+    }
+
+    pub fn from_lua_str(code: &str, name: &str) -> Result<Self, String> {
+        let lua = Lua::new();
+        let val: LuaValue = lua
+            .load(code)
+            .set_name(name)
+            .eval()
+            .map_err(|e| format!("failed to evaluate {name}: {e}"))?;
+
+        if matches!(val, LuaValue::Nil) {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
-        toml::from_str(&raw).map_err(|e| format!("failed to parse {}: {}", path.display(), e))
+
+        lua.from_value::<Config>(val)
+            .map_err(|e| format!("failed to decode config table from {name}: {e}"))
     }
 }
 
@@ -142,6 +203,8 @@ fn default_plugin_dirs() -> Vec<String> {
 }
 fn default_enabled_plugins() -> Vec<String> { vec!["wscreensavers".into()] }
 fn default_true() -> bool { true }
+fn default_blackout_timeout_sec() -> u64 { 600 }
+fn default_blackout_mode() -> String { "dpms".into() }
 
 #[cfg(test)]
 mod tests {
@@ -151,6 +214,8 @@ mod tests {
     fn default_config_and_compositor_presets() {
         let cfg = Config::default();
         assert_eq!(cfg.daemon.vt, 1);
+        assert_eq!(cfg.greeter.blackout_timeout_sec, 600);
+        assert_eq!(cfg.greeter.blackout_mode, "dpms");
         assert_eq!(cfg.compositor.resolved_command()[0], "Hyprland");
 
         let cage = CompositorConfig {
@@ -167,12 +232,50 @@ mod tests {
     }
 
     #[test]
+    fn parse_lua_config_with_savers_and_blackout() {
+        let raw = r#"
+return {
+    daemon = {
+        vt = 2,
+    },
+    greeter = {
+        enabled_plugins = { "wscreensavers" },
+        blackout_timeout_sec = 900,
+        blackout_mode = "blank",
+    },
+    plugins = {
+        wscreensavers = {
+            safe_for_work = true,
+            mode = "wallpaper",
+            savers = { "glmatrix", "flurry", "pipes3d" },
+            per_monitor = {
+                ["HDMI-A-1"] = "glmatrix",
+                ["DP-2"] = "pipes3d",
+            },
+            cycle_interval_sec = 180,
+        },
+    },
+}
+"#;
+        let cfg = Config::from_lua_str(raw, "test.lua").unwrap();
+        assert_eq!(cfg.daemon.vt, 2);
+        assert_eq!(cfg.greeter.blackout_timeout_sec, 900);
+        assert_eq!(cfg.greeter.blackout_mode, "blank");
+        let ws = &cfg.plugins["wscreensavers"];
+        assert_eq!(ws["savers"][0].as_str(), Some("glmatrix"));
+        assert_eq!(ws["savers"][2].as_str(), Some("pipes3d"));
+        assert_eq!(ws["per_monitor"]["DP-2"].as_str(), Some("pipes3d"));
+        assert_eq!(ws["cycle_interval_sec"].as_u64(), Some(180));
+    }
+
+    #[test]
     fn parse_toml_with_plugin_section() {
         let raw = r#"
 [daemon]
 vt = 2
 [greeter]
 enabled_plugins = ["wscreensavers", "clock"]
+blackout_timeout_sec = 300
 [plugins.wscreensavers]
 mode = "wallpaper"
 saver_id = "starfield"
@@ -180,6 +283,7 @@ saver_id = "starfield"
         let cfg: Config = toml::from_str(raw).unwrap();
         assert_eq!(cfg.daemon.vt, 2);
         assert_eq!(cfg.greeter.enabled_plugins.len(), 2);
+        assert_eq!(cfg.greeter.blackout_timeout_sec, 300);
         assert_eq!(
             cfg.plugins["wscreensavers"]["saver_id"].as_str(),
             Some("starfield")

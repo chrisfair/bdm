@@ -17,12 +17,12 @@ test:
 	cargo test --workspace
 
 preview:
-	cargo run -p bdm-greeter -- --preview --plugin-dir ./plugins --config ./config/config.toml
+	cargo run -p bdm-greeter -- --preview --plugin-dir ./plugins --config ./config/config.lua
 
 install: release
 	install -Dm755 target/release/bdmd "$(DESTDIR)$(PREFIX)/bin/bdmd"
 	install -Dm755 target/release/bdm-greeter "$(DESTDIR)$(PREFIX)/bin/bdm-greeter"
-	install -Dm644 config/config.toml "$(DESTDIR)$(SYSCONFDIR)/bdm/config.toml"
+	install -Dm644 config/config.lua "$(DESTDIR)$(SYSCONFDIR)/bdm/config.lua"
 	sed 's|/usr/local/bin|$(PREFIX)/bin|g' config/greeter-hyprland.conf > /tmp/bdm-greeter-hyprland.conf
 	install -Dm644 /tmp/bdm-greeter-hyprland.conf "$(DESTDIR)$(SYSCONFDIR)/bdm/greeter-hyprland.conf"
 	rm -f /tmp/bdm-greeter-hyprland.conf

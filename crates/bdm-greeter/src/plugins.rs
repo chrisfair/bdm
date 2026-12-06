@@ -1,5 +1,5 @@
 use bdm_core::config::Config;
-use mlua::{Function, Lua, RegistryKey, Table, Value};
+use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,32 +24,20 @@ pub struct PluginHost {
     on_shutdown: Vec<RegistryKey>,
 }
 
-fn toml_to_lua(lua: &Lua, val: &toml::Value) -> mlua::Result<Value> {
-    match val {
-        toml::Value::String(s) => Ok(Value::String(lua.create_string(s)?)),
-        toml::Value::Integer(i) => Ok(Value::Integer(*i)),
-        toml::Value::Float(f) => Ok(Value::Number(*f)),
-        toml::Value::Boolean(b) => Ok(Value::Boolean(*b)),
-        toml::Value::Array(arr) => {
-            let tbl = lua.create_table()?;
-            for (idx, item) in arr.iter().enumerate() {
-                tbl.set(idx + 1, toml_to_lua(lua, item)?)?;
-            }
-            Ok(Value::Table(tbl))
+fn config_home_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg));
         }
-        toml::Value::Table(map) => {
-            let tbl = lua.create_table()?;
-            for (k, v) in map {
-                tbl.set(k.as_str(), toml_to_lua(lua, v)?)?;
-            }
-            Ok(Value::Table(tbl))
-        }
-        toml::Value::Datetime(dt) => Ok(Value::String(lua.create_string(dt.to_string())?)),
     }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config"))
 }
 
 impl PluginHost {
-    pub fn new(cfg: &Config) -> mlua::Result<Self> {
+    pub fn new(cfg: &Config, preview: bool) -> mlua::Result<Self> {
         let lua = Lua::new();
         let shared = Arc::new(Mutex::new(PluginSharedState::default()));
 
@@ -61,7 +49,6 @@ impl PluginHost {
 
         let bdm_tbl = lua.create_table()?;
 
-        // Hook registrars
         let reg_hook = |lua: &Lua, target: Arc<Mutex<Vec<RegistryKey>>>| -> mlua::Result<Function> {
             lua.create_function(move |lua, func: Function| {
                 let key = lua.create_registry_value(func)?;
@@ -75,6 +62,12 @@ impl PluginHost {
         bdm_tbl.set("on_auth_success", reg_hook(&lua, Arc::clone(&on_ok_keys))?)?;
         bdm_tbl.set("on_auth_fail", reg_hook(&lua, Arc::clone(&on_fail_keys))?)?;
         bdm_tbl.set("on_shutdown", reg_hook(&lua, Arc::clone(&on_shut_keys))?)?;
+
+        // bdm.is_preview() -> bool
+        bdm_tbl.set(
+            "is_preview",
+            lua.create_function(move |_, ()| Ok(preview))?,
+        )?;
 
         // bdm.log(msg)
         {
@@ -119,16 +112,64 @@ impl PluginHost {
             bdm_tbl.set(
                 "plugin_config",
                 lua.create_function(move |lua, name: String| {
-                    let tbl = lua.create_table()?;
-                    if let Some(map) = plugin_cfgs.get(&name) {
-                        for (k, v) in map {
-                            tbl.set(k.as_str(), toml_to_lua(lua, v)?)?;
-                        }
+                    if let Some(val) = plugin_cfgs.get(&name) {
+                        lua.to_value(val)
+                    } else {
+                        Ok(Value::Table(lua.create_table()?))
                     }
-                    Ok(tbl)
                 })?,
             )?;
         }
+
+        // bdm.write_config_json(rel_path, table) -> (ok, err_or_nil)
+        // Writes a JSON config file under the greeter's XDG_CONFIG_HOME (skipped in --preview
+        // so preview mode never modifies the logged-in user's personal config).
+        bdm_tbl.set(
+            "write_config_json",
+            lua.create_function(move |lua, (rel_path, val): (String, Value)| {
+                if preview {
+                    return Ok((true, Value::Nil));
+                }
+                let p = Path::new(&rel_path);
+                if p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string("invalid relative config path")?),
+                    ));
+                }
+                let Some(base) = config_home_dir() else {
+                    return Ok((
+                        false,
+                        Value::String(lua.create_string("no XDG_CONFIG_HOME/HOME set")?),
+                    ));
+                };
+                let json_val: serde_json::Value = match lua.from_value(val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok((false, Value::String(lua.create_string(e.to_string())?)));
+                    }
+                };
+                let full_path = base.join(p);
+                if let Some(parent) = full_path.parent() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        return Ok((false, Value::String(lua.create_string(e.to_string())?)));
+                    }
+                }
+                let serialized = match serde_json::to_string_pretty(&json_val) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok((false, Value::String(lua.create_string(e.to_string())?)));
+                    }
+                };
+                match fs::write(&full_path, serialized) {
+                    Ok(()) => Ok((true, Value::Nil)),
+                    Err(e) => Ok((false, Value::String(lua.create_string(e.to_string())?))),
+                }
+            })?,
+        )?;
 
         // bdm.spawn_background(cmd, args_table) -> (ok, pid_or_err)
         {
@@ -187,7 +228,6 @@ impl PluginHost {
             on_shutdown: Vec::new(),
         };
 
-        // Load enabled plugins from configured directories
         for name in &cfg.greeter.enabled_plugins {
             if let Some(path) = find_plugin_file(name, &cfg.greeter.plugin_dirs) {
                 if let Err(e) = host.load_file(&path) {
@@ -318,6 +358,7 @@ mod tests {
 bdm.on_init(function()
     local c = bdm.plugin_config("sample")
     bdm.log("init:" .. tostring(c.greeting))
+    bdm.log("first_saver:" .. tostring(c.savers[1]))
     bdm.set_css("window { opacity: 0.98; }")
 end)
 bdm.on_monitor_focus(function(m)
@@ -333,11 +374,15 @@ end)
         let mut cfg = Config::default();
         cfg.greeter.plugin_dirs = vec![dir.to_string_lossy().into_owned()];
         cfg.greeter.enabled_plugins = vec!["sample".into()];
-        let mut t = toml::Table::new();
-        t.insert("greeting".into(), toml::Value::String("hello".into()));
-        cfg.plugins.insert("sample".into(), t);
+        cfg.plugins.insert(
+            "sample".into(),
+            serde_json::json!({
+                "greeting": "hello",
+                "savers": ["glmatrix", "flurry"],
+            }),
+        );
 
-        let host = PluginHost::new(&cfg).unwrap();
+        let host = PluginHost::new(&cfg, true).unwrap();
         host.emit_init();
         host.emit_monitor_focus("DP-1", 2560, 1440);
         host.emit_auth_fail("bad pass");
@@ -347,6 +392,7 @@ end)
         {
             let st = host.shared.lock().unwrap();
             assert!(st.logs.contains(&"init:hello".to_string()));
+            assert!(st.logs.contains(&"first_saver:glmatrix".to_string()));
             assert!(st.logs.contains(&"mon:DP-1".to_string()));
         }
         let _ = fs::remove_dir_all(&dir);

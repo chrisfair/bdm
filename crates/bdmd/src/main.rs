@@ -339,7 +339,7 @@ fn run_session_worker(cfg: &Config, username: &str, session_id: &str) -> i32 {
 }
 
 fn main() {
-    let mut config_path = PathBuf::from("/etc/bdm/config.toml");
+    let mut config_path = Config::default_path();
     let mut mode = "daemon".to_string();
     let mut worker_user = String::new();
     let mut worker_session = String::new();

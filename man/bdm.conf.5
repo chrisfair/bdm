@@ -1,13 +1,15 @@
-.TH BDM.CONF 5 "December 2026" "BDM 0.1.6" "File Formats"
+.TH BDM.CONF 5 "December 2026" "BDM 0.2.0" "File Formats"
 .SH NAME
-bdm.conf \- configuration file for BDM (/etc/bdm/config.toml)
+bdm.conf \- Lua configuration file for BDM (/etc/bdm/config.lua)
 .SH DESCRIPTION
 BDM reads its configuration from
+.I /etc/bdm/config.lua
+which returns a Lua table. All sections and keys have built-in defaults
+and may be omitted. Legacy
 .I /etc/bdm/config.toml
-in TOML format. All sections and keys have built-in defaults and may be
-omitted.
+files are still supported as a fallback.
 .SH SECTIONS
-.SS [daemon]
+.SS daemon
 .TP
 .B vt
 Virtual terminal number owned by
@@ -18,58 +20,58 @@ Default:
 .B socket_path
 Unix domain socket path for greeter IPC.
 Default:
-.IR /run/bdm/bdmd.sock .
+.IR "/run/bdm/bdmd.sock" .
 .TP
 .B state_file
 Path where last-used username and session are saved atomically.
 Default:
-.IR /var/lib/bdm/state.json .
+.IR "/var/lib/bdm/state.json" .
 .TP
 .B pam_service
 PAM service name under
 .IR /etc/pam.d/ .
 Default:
-.IR bdm .
+.IR "bdm" .
 .TP
 .B greeter_user
 Unprivileged system user that runs the greeter compositor and UI.
 Default:
-.IR greeter .
+.IR "greeter" .
 .TP
 .B restart_delay_ms
 Delay in milliseconds before restarting a crashed greeter compositor.
 Default:
 .IR 500 .
-.SS [compositor]
+.SS compositor
 .TP
 .B kind
 Compositor preset:
-.I hyprland
+.I "hyprland"
 or
-.IR cage .
+.IR "cage" .
 Default:
-.IR hyprland .
+.IR "hyprland" .
 .TP
 .B command
 Optional explicit command array overriding the preset command.
-.SS [greeter]
+.SS greeter
 .TP
 .B plugin_dirs
 Ordered list of directories scanned for
 .I *.lua
 plugins.
 Default:
-.IR ["/usr/share/bdm/plugins", "/etc/bdm/plugins"] .
+.IR { "/usr/share/bdm/plugins", "/etc/bdm/plugins" } .
 .TP
 .B enabled_plugins
 List of plugin names (without
 .IR .lua )
 to load.
 Default:
-.IR ["wscreensavers"] .
+.IR { "wscreensavers" } .
 .TP
 .B active_monitor_only
-Show the login card only on the currently focused/active monitor.
+Show the login card only on whichever monitor the mouse pointer is on.
 Default:
 .IR true .
 .TP
@@ -97,7 +99,25 @@ Default:
 Pre-select the last used Wayland/X11 session.
 Default:
 .IR true .
-.SS [plugins.wscreensavers]
+.TP
+.B blackout_timeout_sec
+Seconds of inactivity before blacking out or powering off the display
+monitors. Set to
+.I 0
+to disable display blackout.
+Default:
+.IR 600 .
+.TP
+.B blackout_mode
+Either
+.I "dpms"
+(power off monitors via compositor DPMS, falling back to a black overlay
+when DPMS is unavailable) or
+.I "blank"
+(solid black overlay across all monitors).
+Default:
+.IR "dpms" .
+.SS plugins.wscreensavers
 .TP
 .B safe_for_work
 Keep login backgrounds work-friendly by blocking screensavers with drug
@@ -105,29 +125,62 @@ references, rude gestures, profanity, or unmoderated internet imagery.
 Default:
 .IR true .
 .TP
-.B saver_id
-Optional specific
-.B wscreensavers
-ID to run. Empty string uses the work-friendly default or cycle.
-Default:
-.IR "" .
-.TP
 .B mode
 Either
-.I wallpaper
+.I "wallpaper"
 (Wayland background layer-shell across all monitors) or
-.IR saver .
+.IR "saver" .
 Default:
-.IR wallpaper .
+.IR "wallpaper" .
+.TP
+.B savers
+List of
+.B wscreensavers
+IDs to display and rotate through (for example
+.IR { "glmatrix", "flurry", "pipes3d" } ).
+Empty table uses the work-friendly default pool.
+Default:
+.IR {} .
+.TP
+.B per_monitor
+Optional map of Wayland connector names to specific saver IDs (for example
+.IR { ["HDMI-A-1"] = "glmatrix", ["DP-2"] = "pipes3d" } ).
+Default:
+.IR {} .
+.TP
+.B cycle_interval_sec
+How often to rotate between entries in
+.B savers
+in seconds (rounded up to minutes for wscreensavers;
+.I 0
+disables rotation).
+Default:
+.IR 300 .
+.TP
+.B random
+Randomize rotation order when
+.I true
+or cycle sequentially when
+.IR false .
+Default:
+.IR true .
+.TP
+.B saver_id
+Optional single saver ID fallback used when
+.B savers
+is empty.
+Default:
+.IR "" .
 .SH FILES
 .TP
-.I /etc/bdm/config.toml
-Primary BDM configuration file.
+.I /etc/bdm/config.lua
+Primary BDM Lua configuration file.
+.TP
+.I /etc/bdm/greeter-hyprland.lua
+Hyprland Lua configuration used on Hyprland 0.57+.
 .TP
 .I /etc/bdm/greeter-hyprland.conf
-Hyprland configuration used when
-.B [compositor].kind = "hyprland"
-is active.
+Classic Hyprland configuration fallback.
 .SH SEE ALSO
 .BR bdmd (8),
 .BR bdm-greeter (1)

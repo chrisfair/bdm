@@ -5,7 +5,7 @@ Conflicts=getty@tty1.service
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/bdmd --config /etc/bdm/config.toml
+ExecStart=/usr/local/bin/bdmd --config /etc/bdm/config.lua
 Restart=always
 RestartSec=1
 StandardInput=tty

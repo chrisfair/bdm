@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_CSS: &str = include_str!("style.css");
 
@@ -31,7 +31,7 @@ struct CliArgs {
 }
 
 fn parse_args() -> CliArgs {
-    let mut config_path = PathBuf::from("/etc/bdm/config.toml");
+    let mut config_path = Config::default_path();
     let mut plugin_dir_override = None;
     let mut preview = false;
 
@@ -84,28 +84,40 @@ fn find_monitor_by_connector(connector: &str) -> Option<gdk::Monitor> {
     })
 }
 
-/// Query Hyprland's local IPC socket directly (no subprocess) to find which
-/// monitor currently contains the mouse pointer (falling back to the focused monitor).
-fn hyprland_cursor_monitor() -> Option<String> {
+fn hyprland_ipc_query(cmd: &str) -> Option<String> {
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
     let sock_path = format!("{runtime}/hypr/{sig}/.socket.sock");
+    let mut s = UnixStream::connect(&sock_path).ok()?;
+    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
+    s.write_all(cmd.as_bytes()).ok()?;
+    let mut buf = String::new();
+    s.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
 
-    let query = |cmd: &str| -> Option<String> {
-        let mut s = UnixStream::connect(&sock_path).ok()?;
-        let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
-        let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
-        s.write_all(cmd.as_bytes()).ok()?;
-        let mut buf = String::new();
-        s.read_to_string(&mut buf).ok()?;
-        Some(buf)
+fn hyprland_set_dpms(on: bool) -> bool {
+    let cmd = if on {
+        "dispatch dpms on"
+    } else {
+        "dispatch dpms off"
     };
+    hyprland_ipc_query(cmd)
+        .map(|resp| resp.trim().eq_ignore_ascii_case("ok"))
+        .unwrap_or(false)
+}
 
-    let cursor_val: serde_json::Value = serde_json::from_str(&query("j/cursorpos")?).ok()?;
+/// Query Hyprland's local IPC socket directly (no subprocess) to find the
+/// cursor coordinates and which monitor currently contains the mouse pointer.
+fn hyprland_cursor_state() -> Option<(i64, i64, String)> {
+    let cursor_val: serde_json::Value =
+        serde_json::from_str(&hyprland_ipc_query("j/cursorpos")?).ok()?;
     let cx = cursor_val.get("x")?.as_f64()?;
     let cy = cursor_val.get("y")?.as_f64()?;
 
-    let mons_val: serde_json::Value = serde_json::from_str(&query("j/monitors")?).ok()?;
+    let mons_val: serde_json::Value =
+        serde_json::from_str(&hyprland_ipc_query("j/monitors")?).ok()?;
     let mons = mons_val.as_array()?;
 
     let mut focused_fallback: Option<String> = None;
@@ -116,7 +128,11 @@ fn hyprland_cursor_monitor() -> Option<String> {
         }
         let mx = m.get("x")?.as_f64()?;
         let my = m.get("y")?.as_f64()?;
-        let scale = m.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0).max(0.1);
+        let scale = m
+            .get("scale")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .max(0.1);
         let mut mw = m.get("width")?.as_f64()? / scale;
         let mut mh = m.get("height")?.as_f64()? / scale;
         let transform = m.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -124,11 +140,15 @@ fn hyprland_cursor_monitor() -> Option<String> {
             std::mem::swap(&mut mw, &mut mh);
         }
         if cx >= mx && cx < mx + mw && cy >= my && cy < my + mh {
-            return Some(name.to_string());
+            return Some((cx.round() as i64, cy.round() as i64, name.to_string()));
         }
     }
 
-    focused_fallback
+    focused_fallback.map(|m| (cx.round() as i64, cy.round() as i64, m))
+}
+
+fn hyprland_cursor_monitor() -> Option<String> {
+    hyprland_cursor_state().map(|(_, _, mon)| mon)
 }
 
 fn apply_css(extra: &[String]) {
@@ -164,7 +184,7 @@ fn main() {
     });
 
     let plugin_host = Rc::new(RefCell::new(
-        PluginHost::new(&cfg).expect("failed to initialize Lua plugin host"),
+        PluginHost::new(&cfg, cli.preview).expect("failed to initialize Lua plugin host"),
     ));
 
     let app = Application::builder()
@@ -408,12 +428,48 @@ fn main() {
         let do_login_enter = do_login.clone();
         pass_entry.connect_activate(move |_| do_login_enter());
 
-        // Keyboard controller: Esc exits in preview mode; update CapsLock warning
+        // Idle blackout / DPMS management
+        let last_activity = Rc::new(RefCell::new(Instant::now()));
+        let is_blacked_out = Rc::new(RefCell::new(false));
+        let blackout_windows: Rc<RefCell<Vec<ApplicationWindow>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let note_activity: Rc<dyn Fn()> = {
+            let last_ref = Rc::clone(&last_activity);
+            let black_ref = Rc::clone(&is_blacked_out);
+            let wins_ref = Rc::clone(&blackout_windows);
+            let pass_ref = pass_entry.clone();
+            Rc::new(move || {
+                *last_ref.borrow_mut() = Instant::now();
+                if *black_ref.borrow() {
+                    *black_ref.borrow_mut() = false;
+                    let _ = hyprland_set_dpms(true);
+                    for w in wins_ref.borrow_mut().drain(..) {
+                        w.close();
+                    }
+                    pass_ref.grab_focus();
+                    eprintln!("bdm-greeter: display woke on user activity");
+                }
+            })
+        };
+
+        // Track mouse motion over the login card itself as activity
+        {
+            let login_motion = EventControllerMotion::new();
+            let act_enter = Rc::clone(&note_activity);
+            login_motion.connect_enter(move |_, _, _| act_enter());
+            let act_move = Rc::clone(&note_activity);
+            login_motion.connect_motion(move |_, _, _| act_move());
+            login_win.add_controller(login_motion);
+        }
+
+        // Keyboard controller: Esc exits in preview mode; update CapsLock warning & activity
         let key_ctrl = EventControllerKey::new();
         let app_esc = app.clone();
         let host_esc = Rc::clone(&host_activate);
         let caps_key = caps_lbl.clone();
+        let act_key = Rc::clone(&note_activity);
         key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
+            act_key();
             if state.contains(gdk::ModifierType::LOCK_MASK) {
                 caps_key.set_text("Caps Lock is ON");
             } else {
@@ -431,6 +487,69 @@ fn main() {
         login_win.set_child(Some(&card));
         login_win.present();
         pass_entry.grab_focus();
+
+        // Idle blackout timer (disabled in --preview or when blackout_timeout_sec == 0)
+        if !preview_flag && cfg_activate.greeter.blackout_timeout_sec > 0 {
+            let timeout_secs = cfg_activate.greeter.blackout_timeout_sec;
+            let mode = cfg_activate.greeter.blackout_mode.to_lowercase();
+            let last_ref = Rc::clone(&last_activity);
+            let black_ref = Rc::clone(&is_blacked_out);
+            let wins_ref = Rc::clone(&blackout_windows);
+            let app_ref = app.clone();
+            let act_wake = Rc::clone(&note_activity);
+            glib::timeout_add_seconds_local(1, move || {
+                if !*black_ref.borrow()
+                    && last_ref.borrow().elapsed() >= Duration::from_secs(timeout_secs)
+                {
+                    *black_ref.borrow_mut() = true;
+                    eprintln!(
+                        "bdm-greeter: idle timeout ({timeout_secs}s) reached, blacking out display (mode={mode})"
+                    );
+                    let used_dpms = mode != "blank" && hyprland_set_dpms(false);
+                    if !used_dpms && layer_shell_ok {
+                        let mut curtains = wins_ref.borrow_mut();
+                        for mon in collect_monitors() {
+                            let curtain = ApplicationWindow::builder()
+                                .application(&app_ref)
+                                .decorated(false)
+                                .build();
+                            curtain.add_css_class("bdm-blackout");
+                            curtain.init_layer_shell();
+                            curtain.set_layer(Layer::Overlay);
+                            curtain.set_keyboard_mode(KeyboardMode::Exclusive);
+                            curtain.set_namespace(Some("bdm-blackout"));
+                            curtain.set_monitor(Some(&mon));
+                            curtain.set_anchor(Edge::Top, true);
+                            curtain.set_anchor(Edge::Bottom, true);
+                            curtain.set_anchor(Edge::Left, true);
+                            curtain.set_anchor(Edge::Right, true);
+
+                            let bx = GtkBox::new(Orientation::Vertical, 0);
+                            bx.set_hexpand(true);
+                            bx.set_vexpand(true);
+
+                            let wake_m = EventControllerMotion::new();
+                            let w1 = Rc::clone(&act_wake);
+                            wake_m.connect_motion(move |_, _, _| w1());
+                            bx.add_controller(wake_m);
+
+                            let wake_k = EventControllerKey::new();
+                            let w2 = Rc::clone(&act_wake);
+                            wake_k.connect_key_pressed(move |_, _, _, _| {
+                                w2();
+                                glib::Propagation::Stop
+                            });
+                            curtain.add_controller(wake_k);
+
+                            curtain.set_child(Some(&bx));
+                            curtain.present();
+                            curtains.push(curtain);
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
 
         // Multi-monitor active-screen tracking:
         // Move the login dialog cleanly to whichever monitor the mouse pointer is on,
@@ -466,6 +585,7 @@ fn main() {
                 let app_ref = app.clone();
                 let watched_ref = Rc::clone(&watched);
                 let move_fn = Rc::clone(&move_login_to_monitor);
+                let act_fn = Rc::clone(&note_activity);
                 Rc::new(move || {
                     for mon in collect_monitors() {
                         let conn = mon
@@ -496,13 +616,17 @@ fn main() {
 
                         let motion = EventControllerMotion::new();
                         let move_enter = Rc::clone(&move_fn);
+                        let act_enter = Rc::clone(&act_fn);
                         let mon_enter = mon.clone();
                         motion.connect_enter(move |_, _, _| {
+                            act_enter();
                             move_enter(&mon_enter);
                         });
                         let move_move = Rc::clone(&move_fn);
+                        let act_move = Rc::clone(&act_fn);
                         let mon_move = mon.clone();
                         motion.connect_motion(move |_, _, _| {
+                            act_move();
                             move_move(&mon_move);
                         });
                         surface_box.add_controller(motion);
@@ -521,13 +645,23 @@ fn main() {
                 });
             }
 
-            // On Hyprland, also poll cursor monitor via direct IPC socket so the login card
-            // immediately follows the mouse pointer even before crossing a watcher edge.
+            // On Hyprland, also poll cursor coordinates & monitor via direct IPC socket
+            // so the login card follows the pointer and cursor motion wakes DPMS blackout.
             if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
                 let move_poll = Rc::clone(&move_login_to_monitor);
                 let active_poll = Rc::clone(&active_mon_conn);
+                let act_poll = Rc::clone(&note_activity);
+                let last_pos: Rc<RefCell<Option<(i64, i64)>>> = Rc::new(RefCell::new(None));
                 glib::timeout_add_local(Duration::from_millis(120), move || {
-                    if let Some(conn) = hyprland_cursor_monitor() {
+                    if let Some((cx, cy, conn)) = hyprland_cursor_state() {
+                        let moved = match *last_pos.borrow() {
+                            Some((px, py)) => px != cx || py != cy,
+                            None => false,
+                        };
+                        *last_pos.borrow_mut() = Some((cx, cy));
+                        if moved {
+                            act_poll();
+                        }
                         if active_poll.borrow().as_deref() != Some(conn.as_str()) {
                             if let Some(mon) = find_monitor_by_connector(&conn) {
                                 move_poll(&mon);

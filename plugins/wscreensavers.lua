@@ -2,9 +2,14 @@
 -- Wayland background layer while bdm-greeter renders the login dialog
 -- only on the active monitor.
 --
--- Safe-for-work filtering is enabled by default so no screensavers with
--- drug references, rude gestures, profanity, or unmoderated internet
--- imagery are launched on the login screen.
+-- Configured via `plugins.wscreensavers` in /etc/bdm/config.lua:
+--   safe_for_work      = true          -- blocks NSFW / rude / drug-themed savers
+--   mode               = "wallpaper"   -- "wallpaper" or "saver"
+--   savers             = { "glmatrix", "flurry", "pipes3d" }
+--   per_monitor        = { ["HDMI-A-1"] = "glmatrix", ["DP-2"] = "pipes3d" }
+--   cycle_interval_sec = 300           -- rotate through `savers` every N seconds (0 disables)
+--   random             = true          -- randomize order when cycling
+--   saver_id           = ""            -- single saver fallback when `savers` is empty
 
 local saver_pid = nil
 
@@ -23,12 +28,100 @@ local function canonical_saver_id(id)
     return s
 end
 
+local function is_allowed(id, safe_for_work)
+    if not id or id == "" then
+        return false
+    end
+    if safe_for_work and blocked_savers[canonical_saver_id(id)] then
+        return false
+    end
+    return true
+end
+
 bdm.on_init(function()
     local cfg = bdm.plugin_config("wscreensavers")
     local mode = cfg.mode or "wallpaper"
     local safe_for_work = true
     if cfg.safe_for_work == false then
         safe_for_work = false
+    end
+
+    -- Filter configured saver list
+    local savers = {}
+    if type(cfg.savers) == "table" then
+        for _, raw_id in ipairs(cfg.savers) do
+            local id = tostring(raw_id or "")
+            if is_allowed(id, safe_for_work) then
+                table.insert(savers, id)
+            elseif id ~= "" then
+                bdm.log("wscreensavers: skipped non-work-friendly saver '" .. id .. "'")
+            end
+        end
+    end
+
+    -- Filter optional per-monitor saver map
+    local per_monitor = {}
+    local has_per_monitor = false
+    if type(cfg.per_monitor) == "table" then
+        for mon, raw_id in pairs(cfg.per_monitor) do
+            local id = tostring(raw_id or "")
+            if is_allowed(id, safe_for_work) then
+                per_monitor[tostring(mon)] = id
+                has_per_monitor = true
+            elseif id ~= "" then
+                bdm.log("wscreensavers: skipped non-work-friendly per-monitor saver '" .. id .. "' on " .. tostring(mon))
+            end
+        end
+    end
+
+    -- Single saver fallback
+    local saver_id = tostring(cfg.saver_id or "")
+    if saver_id ~= "" and not is_allowed(saver_id, safe_for_work) then
+        bdm.log("wscreensavers: blocked non-work-friendly saver '" .. saver_id .. "', falling back to glmatrix")
+        saver_id = "glmatrix"
+    end
+
+    -- Sync greeter's wscreensavers/config.json so multi-saver rotation, per-monitor
+    -- overrides, and SFW filtering take effect natively in wscreensavers.
+    local cycle_sec = tonumber(cfg.cycle_interval_sec) or 300
+    local cycle_min = 0
+    if cycle_sec > 0 then
+        cycle_min = math.max(1, math.floor((cycle_sec + 59) / 60))
+    end
+
+    local ws_mode = "random"
+    if cfg.random == false then
+        ws_mode = "cycle"
+    end
+    local wallpaper_saver = "random"
+    if #savers == 1 then
+        ws_mode = "single"
+        wallpaper_saver = savers[1]
+    elseif #savers > 1 then
+        wallpaper_saver = "random"
+    elseif saver_id ~= "" then
+        ws_mode = "single"
+        wallpaper_saver = saver_id
+    end
+
+    local ws_cfg = {
+        mode = ws_mode,
+        selectedSaver = (#savers >= 1 and savers[1]) or (saver_id ~= "" and saver_id or "glmatrix"),
+        cycleTimeoutMinutes = cycle_min,
+        wallpaperMode = has_per_monitor and "per-monitor" or "single",
+        wallpaperEnabled = true,
+        wallpaperSaver = wallpaper_saver,
+        wallpaperPerMonitor = per_monitor,
+        enabledSavers = savers,
+        safeForWork = safe_for_work,
+        dpmsOffMinutes = 0, -- Managed centrally by BDM's greeter.blackout_timeout_sec
+    }
+
+    if not bdm.is_preview() then
+        local wok, werr = bdm.write_config_json("wscreensavers/config.json", ws_cfg)
+        if not wok then
+            bdm.log("wscreensavers: failed to write greeter config.json: " .. tostring(werr))
+        end
     end
 
     local args = {}
@@ -38,15 +131,21 @@ bdm.on_init(function()
         table.insert(args, "-wallpaper")
     end
 
-    local saver_id = cfg.saver_id or ""
-    if saver_id ~= "" then
-        local canon = canonical_saver_id(saver_id)
-        if safe_for_work and blocked_savers[canon] then
-            bdm.log("wscreensavers: blocked non-work-friendly saver '" .. tostring(saver_id) .. "', falling back to glmatrix")
-            saver_id = "glmatrix"
+    -- Pass -saver-id directly when a single saver is pinned (or in preview mode with a list)
+    local cli_saver = ""
+    if not has_per_monitor then
+        if #savers == 1 then
+            cli_saver = savers[1]
+        elseif #savers > 1 and bdm.is_preview() then
+            cli_saver = savers[1]
+        elseif #savers == 0 and saver_id ~= "" then
+            cli_saver = saver_id
         end
+    end
+
+    if cli_saver ~= "" then
         table.insert(args, "-saver-id")
-        table.insert(args, tostring(saver_id))
+        table.insert(args, cli_saver)
     end
 
     local ok, pid_or_err = bdm.spawn_background("wscreensavers", args)
