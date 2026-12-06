@@ -15,8 +15,12 @@ use gtk4::{
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use plugins::PluginHost;
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 
 const DEFAULT_CSS: &str = include_str!("style.css");
 
@@ -70,6 +74,61 @@ fn collect_monitors() -> Vec<gdk::Monitor> {
         }
     }
     out
+}
+
+fn find_monitor_by_connector(connector: &str) -> Option<gdk::Monitor> {
+    collect_monitors().into_iter().find(|m| {
+        m.connector()
+            .map(|c| c.as_str() == connector)
+            .unwrap_or(false)
+    })
+}
+
+/// Query Hyprland's local IPC socket directly (no subprocess) to find which
+/// monitor currently contains the mouse pointer (falling back to the focused monitor).
+fn hyprland_cursor_monitor() -> Option<String> {
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+    let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
+    let sock_path = format!("{runtime}/hypr/{sig}/.socket.sock");
+
+    let query = |cmd: &str| -> Option<String> {
+        let mut s = UnixStream::connect(&sock_path).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+        let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
+        s.write_all(cmd.as_bytes()).ok()?;
+        let mut buf = String::new();
+        s.read_to_string(&mut buf).ok()?;
+        Some(buf)
+    };
+
+    let cursor_val: serde_json::Value = serde_json::from_str(&query("j/cursorpos")?).ok()?;
+    let cx = cursor_val.get("x")?.as_f64()?;
+    let cy = cursor_val.get("y")?.as_f64()?;
+
+    let mons_val: serde_json::Value = serde_json::from_str(&query("j/monitors")?).ok()?;
+    let mons = mons_val.as_array()?;
+
+    let mut focused_fallback: Option<String> = None;
+    for m in mons {
+        let name = m.get("name")?.as_str()?;
+        if m.get("focused").and_then(|v| v.as_bool()).unwrap_or(false) {
+            focused_fallback = Some(name.to_string());
+        }
+        let mx = m.get("x")?.as_f64()?;
+        let my = m.get("y")?.as_f64()?;
+        let scale = m.get("scale").and_then(|v| v.as_f64()).unwrap_or(1.0).max(0.1);
+        let mut mw = m.get("width")?.as_f64()? / scale;
+        let mut mh = m.get("height")?.as_f64()? / scale;
+        let transform = m.get("transform").and_then(|v| v.as_i64()).unwrap_or(0);
+        if matches!(transform, 1 | 3 | 5 | 7) {
+            std::mem::swap(&mut mw, &mut mh);
+        }
+        if cx >= mx && cx < mx + mw && cy >= my && cy < my + mh {
+            return Some(name.to_string());
+        }
+    }
+
+    focused_fallback
 }
 
 fn apply_css(extra: &[String]) {
@@ -154,14 +213,23 @@ fn main() {
             login_win.set_layer(Layer::Overlay);
             login_win.set_keyboard_mode(KeyboardMode::Exclusive);
             login_win.set_namespace(Some("bdm-greeter"));
-            if let Some(first_mon) = monitors.first() {
-                login_win.set_monitor(Some(first_mon));
-                let conn = first_mon
+            let initial_mon = hyprland_cursor_monitor()
+                .and_then(|name| {
+                    monitors.iter().find(|m| {
+                        m.connector()
+                            .map(|c| c.as_str() == name)
+                            .unwrap_or(false)
+                    })
+                })
+                .or_else(|| monitors.first());
+            if let Some(mon) = initial_mon {
+                login_win.set_monitor(Some(mon));
+                let conn = mon
                     .connector()
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| "monitor-0".into());
                 *active_mon_conn.borrow_mut() = Some(conn.clone());
-                let geo = first_mon.geometry();
+                let geo = mon.geometry();
                 host_activate
                     .borrow()
                     .emit_monitor_focus(&conn, geo.width(), geo.height());
@@ -365,33 +433,16 @@ fn main() {
         pass_entry.grab_focus();
 
         // Multi-monitor active-screen tracking:
-        // Place transparent pointer-watcher strips on every monitor so moving the mouse
-        // onto any monitor immediately moves the login dialog to that monitor only,
+        // Move the login dialog cleanly to whichever monitor the mouse pointer is on,
         // leaving all other monitors completely clear for wscreensavers.
-        if layer_shell_ok && cfg_activate.greeter.active_monitor_only && monitors.len() > 1 {
-            for mon in monitors {
-                let watcher = ApplicationWindow::builder()
-                    .application(app)
-                    .decorated(false)
-                    .build();
-                watcher.add_css_class("bdm-watcher");
-                watcher.init_layer_shell();
-                watcher.set_layer(Layer::Top);
-                watcher.set_keyboard_mode(KeyboardMode::None);
-                watcher.set_monitor(Some(&mon));
-                watcher.set_anchor(Edge::Top, true);
-                watcher.set_anchor(Edge::Bottom, true);
-                watcher.set_anchor(Edge::Left, true);
-                watcher.set_anchor(Edge::Right, true);
-
-                let motion = EventControllerMotion::new();
+        if layer_shell_ok && cfg_activate.greeter.active_monitor_only {
+            let move_login_to_monitor: Rc<dyn Fn(&gdk::Monitor)> = {
                 let login_ref = login_win.clone();
                 let pass_ref = pass_entry.clone();
                 let host_ref = Rc::clone(&host_activate);
                 let active_ref = Rc::clone(&active_mon_conn);
-                let mon_ref = mon.clone();
-                motion.connect_enter(move |_, _, _| {
-                    let conn = mon_ref
+                Rc::new(move |mon: &gdk::Monitor| {
+                    let conn = mon
                         .connector()
                         .map(|s| s.to_string())
                         .unwrap_or_else(|| "monitor".into());
@@ -399,18 +450,92 @@ fn main() {
                         return;
                     }
                     *active_ref.borrow_mut() = Some(conn.clone());
-                    // Wayland zwlr_layer_surface_v1 requires unmapping before changing output.
-                    login_ref.set_visible(false);
-                    login_ref.set_monitor(Some(&mon_ref));
-                    login_ref.present();
+                    // libgtk4-layer-shell remaps the layer surface onto the new output cleanly.
+                    login_ref.set_monitor(Some(mon));
                     pass_ref.grab_focus();
-                    let geo = mon_ref.geometry();
+                    let geo = mon.geometry();
                     host_ref
                         .borrow()
                         .emit_monitor_focus(&conn, geo.width(), geo.height());
+                })
+            };
+
+            // Track watched connectors so dynamically hotplugged monitors also get watchers.
+            let watched: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
+            let attach_watchers: Rc<dyn Fn()> = {
+                let app_ref = app.clone();
+                let watched_ref = Rc::clone(&watched);
+                let move_fn = Rc::clone(&move_login_to_monitor);
+                Rc::new(move || {
+                    for mon in collect_monitors() {
+                        let conn = mon
+                            .connector()
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| "monitor".into());
+                        if !watched_ref.borrow_mut().insert(conn) {
+                            continue;
+                        }
+                        let watcher = ApplicationWindow::builder()
+                            .application(&app_ref)
+                            .decorated(false)
+                            .build();
+                        watcher.add_css_class("bdm-watcher");
+                        watcher.init_layer_shell();
+                        watcher.set_layer(Layer::Top);
+                        watcher.set_keyboard_mode(KeyboardMode::None);
+                        watcher.set_namespace(Some("bdm-watcher"));
+                        watcher.set_monitor(Some(&mon));
+                        watcher.set_anchor(Edge::Top, true);
+                        watcher.set_anchor(Edge::Bottom, true);
+                        watcher.set_anchor(Edge::Left, true);
+                        watcher.set_anchor(Edge::Right, true);
+
+                        let surface_box = GtkBox::new(Orientation::Vertical, 0);
+                        surface_box.set_hexpand(true);
+                        surface_box.set_vexpand(true);
+
+                        let motion = EventControllerMotion::new();
+                        let move_enter = Rc::clone(&move_fn);
+                        let mon_enter = mon.clone();
+                        motion.connect_enter(move |_, _, _| {
+                            move_enter(&mon_enter);
+                        });
+                        let move_move = Rc::clone(&move_fn);
+                        let mon_move = mon.clone();
+                        motion.connect_motion(move |_, _, _| {
+                            move_move(&mon_move);
+                        });
+                        surface_box.add_controller(motion);
+                        watcher.set_child(Some(&surface_box));
+                        watcher.present();
+                    }
+                })
+            };
+
+            attach_watchers();
+
+            if let Some(display) = gdk::Display::default() {
+                let attach_on_change = Rc::clone(&attach_watchers);
+                display.monitors().connect_items_changed(move |_, _, _, _| {
+                    attach_on_change();
                 });
-                watcher.add_controller(motion);
-                watcher.present();
+            }
+
+            // On Hyprland, also poll cursor monitor via direct IPC socket so the login card
+            // immediately follows the mouse pointer even before crossing a watcher edge.
+            if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+                let move_poll = Rc::clone(&move_login_to_monitor);
+                let active_poll = Rc::clone(&active_mon_conn);
+                glib::timeout_add_local(Duration::from_millis(120), move || {
+                    if let Some(conn) = hyprland_cursor_monitor() {
+                        if active_poll.borrow().as_deref() != Some(conn.as_str()) {
+                            if let Some(mon) = find_monitor_by_connector(&conn) {
+                                move_poll(&mon);
+                            }
+                        }
+                    }
+                    glib::ControlFlow::Continue
+                });
             }
         }
     });
