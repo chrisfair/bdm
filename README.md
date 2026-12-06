@@ -42,6 +42,7 @@ See `man 5 bdm.conf`, `man 8 bdmd`, and `man 1 bdm-greeter` for the full referen
 ```bash
 make build
 make test
+make coverage
 ```
 
 ## Safe Live Preview (No Logout Required)

@@ -3,7 +3,7 @@ SYSCONFDIR ?= /etc
 DESTDIR ?=
 VERSION := $(shell grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
 
-.PHONY: all build release test preview install deb rpm tarball clean
+.PHONY: all build release test coverage preview install deb rpm tarball clean
 
 all: build
 
@@ -15,6 +15,9 @@ release:
 
 test:
 	cargo test --workspace
+
+coverage:
+	bash scripts/run-coverage.sh 80
 
 preview:
 	cargo run -p bdm-greeter -- --preview --plugin-dir ./plugins --config ./config/config.lua

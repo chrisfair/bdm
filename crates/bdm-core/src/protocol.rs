@@ -120,4 +120,55 @@ mod tests {
         let err2 = read_frame::<_, Request>(&mut Cursor::new(&huge)).unwrap_err();
         assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn rejects_oversized_write_corrupt_json_and_roundtrips_all_variants() {
+        let oversized = Response::Error {
+            message: "x".repeat(MAX_FRAME_BYTES + 16),
+        };
+        let mut sink = Vec::new();
+        let err = write_frame(&mut sink, &oversized).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut bad_frame = Vec::new();
+        bad_frame.extend_from_slice(&(3u32).to_be_bytes());
+        bad_frame.extend_from_slice(b"{{{");
+        let err_json = read_frame::<_, Response>(&mut Cursor::new(&bad_frame)).unwrap_err();
+        assert_eq!(err_json.kind(), std::io::ErrorKind::InvalidData);
+
+        for req in [
+            Request::Ping,
+            Request::GetState,
+            Request::PowerAction {
+                action: PowerOp::Suspend,
+            },
+            Request::PowerAction {
+                action: PowerOp::Reboot,
+            },
+            Request::PowerAction {
+                action: PowerOp::PowerOff,
+            },
+        ] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &req).unwrap();
+            let got: Request = read_frame(&mut Cursor::new(&buf)).unwrap();
+            assert_eq!(got, req);
+        }
+
+        for resp in [
+            Response::Pong,
+            Response::Ok,
+            Response::AuthFailed {
+                reason: "nope".into(),
+            },
+            Response::Error {
+                message: "err".into(),
+            },
+        ] {
+            let mut buf = Vec::new();
+            write_frame(&mut buf, &resp).unwrap();
+            let got: Response = read_frame(&mut Cursor::new(&buf)).unwrap();
+            assert_eq!(got, resp);
+        }
+    }
 }

@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_CSS: &str = include_str!("style.css");
 
+#[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     config_path: PathBuf,
     plugin_dir_override: Option<String>,
@@ -31,11 +32,15 @@ struct CliArgs {
 }
 
 fn parse_args() -> CliArgs {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> CliArgs {
     let mut config_path = Config::default_path();
     let mut plugin_dir_override = None;
     let mut preview = false;
 
-    let mut it = std::env::args().skip(1);
+    let mut it = iter.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--preview" => preview = true,
@@ -57,6 +62,44 @@ fn parse_args() -> CliArgs {
         config_path,
         plugin_dir_override,
         preview,
+    }
+}
+
+struct IdleTracker {
+    last_activity: Instant,
+    blacked_out: bool,
+}
+
+impl IdleTracker {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_activity: now,
+            blacked_out: false,
+        }
+    }
+
+    /// Record user activity; returns true if transitioning out of blackout.
+    fn note_activity(&mut self, now: Instant) -> bool {
+        self.last_activity = now;
+        if self.blacked_out {
+            self.blacked_out = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns true once when idle duration reaches timeout_secs.
+    fn check_blackout(&mut self, now: Instant, timeout_secs: u64) -> bool {
+        if timeout_secs == 0 || self.blacked_out {
+            return false;
+        }
+        if now.saturating_duration_since(self.last_activity) >= Duration::from_secs(timeout_secs) {
+            self.blacked_out = true;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -84,11 +127,14 @@ fn find_monitor_by_connector(connector: &str) -> Option<gdk::Monitor> {
     })
 }
 
-fn hyprland_ipc_query(cmd: &str) -> Option<String> {
+fn hyprland_socket_path() -> Option<String> {
     let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
     let runtime = std::env::var("XDG_RUNTIME_DIR").ok()?;
-    let sock_path = format!("{runtime}/hypr/{sig}/.socket.sock");
-    let mut s = UnixStream::connect(&sock_path).ok()?;
+    Some(format!("{runtime}/hypr/{sig}/.socket.sock"))
+}
+
+fn hyprland_ipc_query_at(sock_path: &str, cmd: &str) -> Option<String> {
+    let mut s = UnixStream::connect(sock_path).ok()?;
     let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
     let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
     s.write_all(cmd.as_bytes()).ok()?;
@@ -97,27 +143,35 @@ fn hyprland_ipc_query(cmd: &str) -> Option<String> {
     Some(buf)
 }
 
-fn hyprland_set_dpms(on: bool) -> bool {
+fn hyprland_ipc_query(cmd: &str) -> Option<String> {
+    let sock_path = hyprland_socket_path()?;
+    hyprland_ipc_query_at(&sock_path, cmd)
+}
+
+fn hyprland_set_dpms_at(sock_path: &str, on: bool) -> bool {
     let cmd = if on {
         "dispatch dpms on"
     } else {
         "dispatch dpms off"
     };
-    hyprland_ipc_query(cmd)
+    hyprland_ipc_query_at(sock_path, cmd)
         .map(|resp| resp.trim().eq_ignore_ascii_case("ok"))
         .unwrap_or(false)
 }
 
-/// Query Hyprland's local IPC socket directly (no subprocess) to find the
-/// cursor coordinates and which monitor currently contains the mouse pointer.
-fn hyprland_cursor_state() -> Option<(i64, i64, String)> {
-    let cursor_val: serde_json::Value =
-        serde_json::from_str(&hyprland_ipc_query("j/cursorpos")?).ok()?;
+fn hyprland_set_dpms(on: bool) -> bool {
+    let Some(sock_path) = hyprland_socket_path() else {
+        return false;
+    };
+    hyprland_set_dpms_at(&sock_path, on)
+}
+
+fn parse_cursor_state_json(cursor_json: &str, mons_json: &str) -> Option<(i64, i64, String)> {
+    let cursor_val: serde_json::Value = serde_json::from_str(cursor_json).ok()?;
     let cx = cursor_val.get("x")?.as_f64()?;
     let cy = cursor_val.get("y")?.as_f64()?;
 
-    let mons_val: serde_json::Value =
-        serde_json::from_str(&hyprland_ipc_query("j/monitors")?).ok()?;
+    let mons_val: serde_json::Value = serde_json::from_str(mons_json).ok()?;
     let mons = mons_val.as_array()?;
 
     let mut focused_fallback: Option<String> = None;
@@ -147,6 +201,14 @@ fn hyprland_cursor_state() -> Option<(i64, i64, String)> {
     focused_fallback.map(|m| (cx.round() as i64, cy.round() as i64, m))
 }
 
+/// Query Hyprland's local IPC socket directly (no subprocess) to find the
+/// cursor coordinates and which monitor currently contains the mouse pointer.
+fn hyprland_cursor_state() -> Option<(i64, i64, String)> {
+    let cursor_json = hyprland_ipc_query("j/cursorpos")?;
+    let mons_json = hyprland_ipc_query("j/monitors")?;
+    parse_cursor_state_json(&cursor_json, &mons_json)
+}
+
 fn hyprland_cursor_monitor() -> Option<String> {
     hyprland_cursor_state().map(|(_, _, mon)| mon)
 }
@@ -169,34 +231,338 @@ fn apply_css(extra: &[String]) {
     );
 }
 
-fn main() {
-    let cli = parse_args();
-    let mut cfg = Config::load(&cli.config_path).unwrap_or_default();
-    if let Some(pdir) = cli.plugin_dir_override {
-        cfg.greeter.plugin_dirs.insert(0, pdir);
+struct LoginCardWidgets {
+    card: GtkBox,
+    #[allow(dead_code)]
+    user_dropdown: DropDown,
+    #[allow(dead_code)]
+    sess_dropdown: DropDown,
+    pass_entry: PasswordEntry,
+    caps_lbl: Label,
+    #[allow(dead_code)]
+    status_lbl: Label,
+    #[allow(dead_code)]
+    login_btn: Button,
+    #[allow(dead_code)]
+    power_buttons: Vec<Button>,
+}
+
+fn build_login_card(
+    cfg: &Config,
+    state: &client::GreeterState,
+    preview_flag: bool,
+    backend: Rc<Backend>,
+    host: Rc<RefCell<PluginHost>>,
+    on_auth_done: Rc<dyn Fn()>,
+) -> LoginCardWidgets {
+    let card = GtkBox::new(Orientation::Vertical, 6);
+    card.add_css_class("bdm-card");
+    card.set_halign(Align::Center);
+    card.set_valign(Align::Center);
+
+    if cfg.greeter.show_clock {
+        let clock_lbl = Label::new(None);
+        clock_lbl.add_css_class("bdm-clock");
+        let date_lbl = Label::new(None);
+        date_lbl.add_css_class("bdm-date");
+
+        let update_clock = {
+            let clock_lbl = clock_lbl.clone();
+            let date_lbl = date_lbl.clone();
+            move || {
+                let now = Local::now();
+                clock_lbl.set_text(&now.format("%H:%M").to_string());
+                date_lbl.set_text(&now.format("%A, %B %e").to_string());
+                glib::ControlFlow::Continue
+            }
+        };
+        update_clock();
+        glib::timeout_add_seconds_local(1, update_clock);
+
+        card.append(&clock_lbl);
+        card.append(&date_lbl);
     }
 
-    let socket_path = std::env::var("BDM_SOCKET").unwrap_or_else(|_| cfg.daemon.socket_path.clone());
-    let backend = Rc::new(if cli.preview {
-        Backend::Preview
+    if cfg.greeter.show_hostname {
+        let host_text = if preview_flag {
+            format!("{}  •  BDM Preview (Esc to exit)", state.hostname)
+        } else {
+            state.hostname.clone()
+        };
+        let host_lbl = Label::new(Some(&host_text));
+        host_lbl.add_css_class("bdm-hostname");
+        card.append(&host_lbl);
+    }
+
+    // User picker
+    let user_lbl = Label::new(Some("User"));
+    user_lbl.set_halign(Align::Start);
+    user_lbl.add_css_class("bdm-label");
+    card.append(&user_lbl);
+
+    let user_names: Vec<String> = state.users.iter().map(|u| u.username.clone()).collect();
+    let user_refs: Vec<&str> = user_names.iter().map(|s| s.as_str()).collect();
+    let user_model = StringList::new(&user_refs);
+    let user_dropdown = DropDown::new(Some(user_model), gtk4::Expression::NONE);
+    if let Some(last_u) = &state.last_user {
+        if let Some(pos) = user_names.iter().position(|u| u == last_u) {
+            user_dropdown.set_selected(pos as u32);
+        }
+    }
+    card.append(&user_dropdown);
+
+    // Session picker (Wayland & X11)
+    let sess_lbl = Label::new(Some("Session"));
+    sess_lbl.set_halign(Align::Start);
+    sess_lbl.add_css_class("bdm-label");
+    card.append(&sess_lbl);
+
+    let sess_labels: Vec<String> = state
+        .sessions
+        .iter()
+        .map(|s| format!("{} [{}]", s.name, s.kind.label()))
+        .collect();
+    let sess_ids: Vec<String> = state.sessions.iter().map(|s| s.id.clone()).collect();
+    let sess_refs: Vec<&str> = sess_labels.iter().map(|s| s.as_str()).collect();
+    let sess_model = StringList::new(&sess_refs);
+    let sess_dropdown = DropDown::new(Some(sess_model), gtk4::Expression::NONE);
+    if let Some(last_s) = &state.last_session {
+        if let Some(pos) = sess_ids.iter().position(|id| id == last_s) {
+            sess_dropdown.set_selected(pos as u32);
+        }
+    }
+    card.append(&sess_dropdown);
+
+    // Password entry + CapsLock warning
+    let pass_lbl = Label::new(Some("Password"));
+    pass_lbl.set_halign(Align::Start);
+    pass_lbl.add_css_class("bdm-label");
+    card.append(&pass_lbl);
+
+    let pass_entry = PasswordEntry::new();
+    pass_entry.set_show_peek_icon(true);
+    card.append(&pass_entry);
+
+    let caps_lbl = Label::new(None);
+    caps_lbl.add_css_class("bdm-caps");
+    caps_lbl.set_halign(Align::Start);
+    card.append(&caps_lbl);
+
+    let status_lbl = Label::new(None);
+    status_lbl.add_css_class("bdm-status");
+    status_lbl.set_wrap(true);
+    card.append(&status_lbl);
+
+    let login_btn = Button::with_label("Sign In");
+    login_btn.add_css_class("bdm-login");
+    card.append(&login_btn);
+
+    let mut power_buttons = Vec::new();
+    if cfg.greeter.show_power_buttons {
+        let pbox = GtkBox::new(Orientation::Horizontal, 8);
+        pbox.set_halign(Align::Center);
+        pbox.set_margin_top(12);
+
+        for (label, op) in [
+            ("Suspend", PowerOp::Suspend),
+            ("Reboot", PowerOp::Reboot),
+            ("Power Off", PowerOp::PowerOff),
+        ] {
+            let btn = Button::with_label(label);
+            btn.add_css_class("bdm-power");
+            let backend_p = Rc::clone(&backend);
+            let status_p = status_lbl.clone();
+            btn.connect_clicked(move |_| {
+                if let Err(e) = backend_p.power_action(op) {
+                    status_p.set_text(&e);
+                }
+            });
+            pbox.append(&btn);
+            power_buttons.push(btn);
+        }
+        card.append(&pbox);
+    }
+
+    let do_login = {
+        let user_dropdown = user_dropdown.clone();
+        let sess_dropdown = sess_dropdown.clone();
+        let pass_entry = pass_entry.clone();
+        let status_lbl = status_lbl.clone();
+        let user_names = Rc::new(user_names);
+        let sess_ids = Rc::new(sess_ids);
+        let backend = Rc::clone(&backend);
+        let host = Rc::clone(&host);
+        let done = Rc::clone(&on_auth_done);
+        move || {
+            let u_idx = user_dropdown.selected() as usize;
+            let s_idx = sess_dropdown.selected() as usize;
+            let username = user_names.get(u_idx).cloned().unwrap_or_default();
+            let session_id = sess_ids.get(s_idx).cloned().unwrap_or_default();
+            let password = pass_entry.text().to_string();
+
+            if username.is_empty() || session_id.is_empty() {
+                status_lbl.set_text("Select a user and session.");
+                return;
+            }
+            match backend.authenticate(&username, &password, &session_id) {
+                Ok(()) => {
+                    host.borrow().emit_auth_success(&username);
+                    host.borrow().emit_shutdown();
+                    done();
+                }
+                Err(err) => {
+                    host.borrow().emit_auth_fail(&err);
+                    let msg = host.borrow().take_status_override().unwrap_or(err);
+                    status_lbl.set_text(&msg);
+                    pass_entry.set_text("");
+                    pass_entry.grab_focus();
+                }
+            }
+        }
+    };
+
+    let do_login_btn = do_login.clone();
+    login_btn.connect_clicked(move |_| do_login_btn());
+    let do_login_enter = do_login.clone();
+    pass_entry.connect_activate(move |_| do_login_enter());
+
+    LoginCardWidgets {
+        card,
+        user_dropdown,
+        sess_dropdown,
+        pass_entry,
+        caps_lbl,
+        status_lbl,
+        login_btn,
+        power_buttons,
+    }
+}
+
+fn handle_greeter_key(
+    keyval: gdk::Key,
+    state: gdk::ModifierType,
+    preview_flag: bool,
+    caps_lbl: &Label,
+    note_activity: &dyn Fn(),
+    on_escape: &dyn Fn(),
+) -> glib::Propagation {
+    note_activity();
+    if state.contains(gdk::ModifierType::LOCK_MASK) {
+        caps_lbl.set_text("Caps Lock is ON");
     } else {
-        Backend::Daemon { socket_path }
+        caps_lbl.set_text("");
+    }
+    if preview_flag && keyval == gdk::Key::Escape {
+        on_escape();
+        return glib::Propagation::Stop;
+    }
+    glib::Propagation::Proceed
+}
+
+fn create_blackout_curtain(
+    app: &Application,
+    mon: &gdk::Monitor,
+    layer_shell_ok: bool,
+    act_wake: Rc<dyn Fn()>,
+) -> ApplicationWindow {
+    let curtain = ApplicationWindow::builder()
+        .application(app)
+        .decorated(false)
+        .build();
+    curtain.add_css_class("bdm-blackout");
+    if layer_shell_ok {
+        curtain.init_layer_shell();
+        curtain.set_layer(Layer::Overlay);
+        curtain.set_keyboard_mode(KeyboardMode::Exclusive);
+        curtain.set_namespace(Some("bdm-blackout"));
+        curtain.set_monitor(Some(mon));
+        curtain.set_anchor(Edge::Top, true);
+        curtain.set_anchor(Edge::Bottom, true);
+        curtain.set_anchor(Edge::Left, true);
+        curtain.set_anchor(Edge::Right, true);
+    }
+
+    let bx = GtkBox::new(Orientation::Vertical, 0);
+    bx.set_hexpand(true);
+    bx.set_vexpand(true);
+
+    let wake_m = EventControllerMotion::new();
+    let w1 = Rc::clone(&act_wake);
+    wake_m.connect_motion(move |_, _, _| w1());
+    bx.add_controller(wake_m);
+
+    let wake_k = EventControllerKey::new();
+    let w2 = Rc::clone(&act_wake);
+    wake_k.connect_key_pressed(move |_, _, _, _| {
+        w2();
+        glib::Propagation::Stop
     });
+    curtain.add_controller(wake_k);
 
-    let plugin_host = Rc::new(RefCell::new(
-        PluginHost::new(&cfg, cli.preview).expect("failed to initialize Lua plugin host"),
-    ));
+    curtain.set_child(Some(&bx));
+    curtain.present();
+    curtain
+}
 
+fn create_monitor_watcher(
+    app: &Application,
+    mon: &gdk::Monitor,
+    move_fn: Rc<dyn Fn(&gdk::Monitor)>,
+    act_fn: Rc<dyn Fn()>,
+) -> ApplicationWindow {
+    let watcher = ApplicationWindow::builder()
+        .application(app)
+        .decorated(false)
+        .build();
+    watcher.add_css_class("bdm-watcher");
+    watcher.init_layer_shell();
+    watcher.set_layer(Layer::Top);
+    watcher.set_keyboard_mode(KeyboardMode::None);
+    watcher.set_namespace(Some("bdm-watcher"));
+    watcher.set_monitor(Some(mon));
+    watcher.set_anchor(Edge::Top, true);
+    watcher.set_anchor(Edge::Bottom, true);
+    watcher.set_anchor(Edge::Left, true);
+    watcher.set_anchor(Edge::Right, true);
+
+    let surface_box = GtkBox::new(Orientation::Vertical, 0);
+    surface_box.set_hexpand(true);
+    surface_box.set_vexpand(true);
+
+    let motion = EventControllerMotion::new();
+    let move_enter = Rc::clone(&move_fn);
+    let act_enter = Rc::clone(&act_fn);
+    let mon_enter = mon.clone();
+    motion.connect_enter(move |_, _, _| {
+        act_enter();
+        move_enter(&mon_enter);
+    });
+    let move_move = Rc::clone(&move_fn);
+    let act_move = Rc::clone(&act_fn);
+    let mon_move = mon.clone();
+    motion.connect_motion(move |_, _, _| {
+        act_move();
+        move_move(&mon_move);
+    });
+    surface_box.add_controller(motion);
+    watcher.set_child(Some(&surface_box));
+    watcher.present();
+    watcher
+}
+
+fn build_greeter_app(
+    cfg: Rc<Config>,
+    backend: Rc<Backend>,
+    plugin_host: Rc<RefCell<PluginHost>>,
+    preview_flag: bool,
+) -> Application {
     let app = Application::builder()
         .application_id("org.bdm.greeter")
         .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
         .build();
 
-    let cfg_rc = Rc::new(cfg);
-    let preview_flag = cli.preview;
-
     let host_activate = Rc::clone(&plugin_host);
-    let cfg_activate = Rc::clone(&cfg_rc);
+    let cfg_activate = Rc::clone(&cfg);
     let backend_activate = Rc::clone(&backend);
 
     app.connect_activate(move |app| {
@@ -256,192 +622,29 @@ fn main() {
             }
         }
 
-        // Build sleek centered login card
-        let card = GtkBox::new(Orientation::Vertical, 6);
-        card.add_css_class("bdm-card");
-        card.set_halign(Align::Center);
-        card.set_valign(Align::Center);
-
-        if cfg_activate.greeter.show_clock {
-            let clock_lbl = Label::new(None);
-            clock_lbl.add_css_class("bdm-clock");
-            let date_lbl = Label::new(None);
-            date_lbl.add_css_class("bdm-date");
-
-            let update_clock = {
-                let clock_lbl = clock_lbl.clone();
-                let date_lbl = date_lbl.clone();
-                move || {
-                    let now = Local::now();
-                    clock_lbl.set_text(&now.format("%H:%M").to_string());
-                    date_lbl.set_text(&now.format("%A, %B %e").to_string());
-                    glib::ControlFlow::Continue
-                }
-            };
-            update_clock();
-            glib::timeout_add_seconds_local(1, update_clock);
-
-            card.append(&clock_lbl);
-            card.append(&date_lbl);
-        }
-
-        if cfg_activate.greeter.show_hostname {
-            let host_text = if preview_flag {
-                format!("{}  •  BDM Preview (Esc to exit)", state.hostname)
-            } else {
-                state.hostname.clone()
-            };
-            let host_lbl = Label::new(Some(&host_text));
-            host_lbl.add_css_class("bdm-hostname");
-            card.append(&host_lbl);
-        }
-
-        // User picker
-        let user_lbl = Label::new(Some("User"));
-        user_lbl.set_halign(Align::Start);
-        user_lbl.add_css_class("bdm-label");
-        card.append(&user_lbl);
-
-        let user_names: Vec<String> = state.users.iter().map(|u| u.username.clone()).collect();
-        let user_refs: Vec<&str> = user_names.iter().map(|s| s.as_str()).collect();
-        let user_model = StringList::new(&user_refs);
-        let user_dropdown = DropDown::new(Some(user_model), gtk4::Expression::NONE);
-        if let Some(last_u) = &state.last_user {
-            if let Some(pos) = user_names.iter().position(|u| u == last_u) {
-                user_dropdown.set_selected(pos as u32);
-            }
-        }
-        card.append(&user_dropdown);
-
-        // Session picker (Wayland & X11)
-        let sess_lbl = Label::new(Some("Session"));
-        sess_lbl.set_halign(Align::Start);
-        sess_lbl.add_css_class("bdm-label");
-        card.append(&sess_lbl);
-
-        let sess_labels: Vec<String> = state
-            .sessions
-            .iter()
-            .map(|s| format!("{} [{}]", s.name, s.kind.label()))
-            .collect();
-        let sess_ids: Vec<String> = state.sessions.iter().map(|s| s.id.clone()).collect();
-        let sess_refs: Vec<&str> = sess_labels.iter().map(|s| s.as_str()).collect();
-        let sess_model = StringList::new(&sess_refs);
-        let sess_dropdown = DropDown::new(Some(sess_model), gtk4::Expression::NONE);
-        if let Some(last_s) = &state.last_session {
-            if let Some(pos) = sess_ids.iter().position(|id| id == last_s) {
-                sess_dropdown.set_selected(pos as u32);
-            }
-        }
-        card.append(&sess_dropdown);
-
-        // Password entry + CapsLock warning
-        let pass_lbl = Label::new(Some("Password"));
-        pass_lbl.set_halign(Align::Start);
-        pass_lbl.add_css_class("bdm-label");
-        card.append(&pass_lbl);
-
-        let pass_entry = PasswordEntry::new();
-        pass_entry.set_show_peek_icon(true);
-        card.append(&pass_entry);
-
-        let caps_lbl = Label::new(None);
-        caps_lbl.add_css_class("bdm-caps");
-        caps_lbl.set_halign(Align::Start);
-        card.append(&caps_lbl);
-
-        let status_lbl = Label::new(None);
-        status_lbl.add_css_class("bdm-status");
-        status_lbl.set_wrap(true);
-        card.append(&status_lbl);
-
-        let login_btn = Button::with_label("Sign In");
-        login_btn.add_css_class("bdm-login");
-        card.append(&login_btn);
-
-        // Power controls
-        if cfg_activate.greeter.show_power_buttons {
-            let pbox = GtkBox::new(Orientation::Horizontal, 8);
-            pbox.set_halign(Align::Center);
-            pbox.set_margin_top(12);
-
-            for (label, op) in [
-                ("Suspend", PowerOp::Suspend),
-                ("Reboot", PowerOp::Reboot),
-                ("Power Off", PowerOp::PowerOff),
-            ] {
-                let btn = Button::with_label(label);
-                btn.add_css_class("bdm-power");
-                let backend_p = Rc::clone(&backend_activate);
-                let status_p = status_lbl.clone();
-                btn.connect_clicked(move |_| {
-                    if let Err(e) = backend_p.power_action(op) {
-                        status_p.set_text(&e);
-                    }
-                });
-                pbox.append(&btn);
-            }
-            card.append(&pbox);
-        }
-
-        // Auth submit handler
-        let do_login = {
-            let user_dropdown = user_dropdown.clone();
-            let sess_dropdown = sess_dropdown.clone();
-            let pass_entry = pass_entry.clone();
-            let status_lbl = status_lbl.clone();
-            let user_names = Rc::new(user_names);
-            let sess_ids = Rc::new(sess_ids);
-            let backend = Rc::clone(&backend_activate);
-            let host = Rc::clone(&host_activate);
-            let app_ref = app.clone();
-            move || {
-                let u_idx = user_dropdown.selected() as usize;
-                let s_idx = sess_dropdown.selected() as usize;
-                let username = user_names.get(u_idx).cloned().unwrap_or_default();
-                let session_id = sess_ids.get(s_idx).cloned().unwrap_or_default();
-                let password = pass_entry.text().to_string();
-
-                if username.is_empty() || session_id.is_empty() {
-                    status_lbl.set_text("Select a user and session.");
-                    return;
-                }
-                match backend.authenticate(&username, &password, &session_id) {
-                    Ok(()) => {
-                        host.borrow().emit_auth_success(&username);
-                        host.borrow().emit_shutdown();
-                        app_ref.quit();
-                    }
-                    Err(err) => {
-                        host.borrow().emit_auth_fail(&err);
-                        let msg = host.borrow().take_status_override().unwrap_or(err);
-                        status_lbl.set_text(&msg);
-                        pass_entry.set_text("");
-                        pass_entry.grab_focus();
-                    }
-                }
-            }
-        };
-
-        let do_login_btn = do_login.clone();
-        login_btn.connect_clicked(move |_| do_login_btn());
-        let do_login_enter = do_login.clone();
-        pass_entry.connect_activate(move |_| do_login_enter());
+        let app_done = app.clone();
+        let widgets = build_login_card(
+            &cfg_activate,
+            &state,
+            preview_flag,
+            Rc::clone(&backend_activate),
+            Rc::clone(&host_activate),
+            Rc::new(move || app_done.quit()),
+        );
+        let card = widgets.card;
+        let pass_entry = widgets.pass_entry;
+        let caps_lbl = widgets.caps_lbl;
 
         // Idle blackout / DPMS management
-        let last_activity = Rc::new(RefCell::new(Instant::now()));
-        let is_blacked_out = Rc::new(RefCell::new(false));
+        let idle_tracker = Rc::new(RefCell::new(IdleTracker::new(Instant::now())));
         let blackout_windows: Rc<RefCell<Vec<ApplicationWindow>>> = Rc::new(RefCell::new(Vec::new()));
 
         let note_activity: Rc<dyn Fn()> = {
-            let last_ref = Rc::clone(&last_activity);
-            let black_ref = Rc::clone(&is_blacked_out);
+            let tracker_ref = Rc::clone(&idle_tracker);
             let wins_ref = Rc::clone(&blackout_windows);
             let pass_ref = pass_entry.clone();
             Rc::new(move || {
-                *last_ref.borrow_mut() = Instant::now();
-                if *black_ref.borrow() {
-                    *black_ref.borrow_mut() = false;
+                if tracker_ref.borrow_mut().note_activity(Instant::now()) {
                     let _ = hyprland_set_dpms(true);
                     for w in wins_ref.borrow_mut().drain(..) {
                         w.close();
@@ -469,18 +672,17 @@ fn main() {
         let caps_key = caps_lbl.clone();
         let act_key = Rc::clone(&note_activity);
         key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
-            act_key();
-            if state.contains(gdk::ModifierType::LOCK_MASK) {
-                caps_key.set_text("Caps Lock is ON");
-            } else {
-                caps_key.set_text("");
-            }
-            if preview_flag && keyval == gdk::Key::Escape {
-                host_esc.borrow().emit_shutdown();
-                app_esc.quit();
-                return glib::Propagation::Stop;
-            }
-            glib::Propagation::Proceed
+            handle_greeter_key(
+                keyval,
+                state,
+                preview_flag,
+                &caps_key,
+                &*act_key,
+                &|| {
+                    host_esc.borrow().emit_shutdown();
+                    app_esc.quit();
+                },
+            )
         });
         login_win.add_controller(key_ctrl);
 
@@ -492,16 +694,15 @@ fn main() {
         if !preview_flag && cfg_activate.greeter.blackout_timeout_sec > 0 {
             let timeout_secs = cfg_activate.greeter.blackout_timeout_sec;
             let mode = cfg_activate.greeter.blackout_mode.to_lowercase();
-            let last_ref = Rc::clone(&last_activity);
-            let black_ref = Rc::clone(&is_blacked_out);
+            let tracker_ref = Rc::clone(&idle_tracker);
             let wins_ref = Rc::clone(&blackout_windows);
             let app_ref = app.clone();
             let act_wake = Rc::clone(&note_activity);
             glib::timeout_add_seconds_local(1, move || {
-                if !*black_ref.borrow()
-                    && last_ref.borrow().elapsed() >= Duration::from_secs(timeout_secs)
+                if tracker_ref
+                    .borrow_mut()
+                    .check_blackout(Instant::now(), timeout_secs)
                 {
-                    *black_ref.borrow_mut() = true;
                     eprintln!(
                         "bdm-greeter: idle timeout ({timeout_secs}s) reached, blacking out display (mode={mode})"
                     );
@@ -509,41 +710,12 @@ fn main() {
                     if !used_dpms && layer_shell_ok {
                         let mut curtains = wins_ref.borrow_mut();
                         for mon in collect_monitors() {
-                            let curtain = ApplicationWindow::builder()
-                                .application(&app_ref)
-                                .decorated(false)
-                                .build();
-                            curtain.add_css_class("bdm-blackout");
-                            curtain.init_layer_shell();
-                            curtain.set_layer(Layer::Overlay);
-                            curtain.set_keyboard_mode(KeyboardMode::Exclusive);
-                            curtain.set_namespace(Some("bdm-blackout"));
-                            curtain.set_monitor(Some(&mon));
-                            curtain.set_anchor(Edge::Top, true);
-                            curtain.set_anchor(Edge::Bottom, true);
-                            curtain.set_anchor(Edge::Left, true);
-                            curtain.set_anchor(Edge::Right, true);
-
-                            let bx = GtkBox::new(Orientation::Vertical, 0);
-                            bx.set_hexpand(true);
-                            bx.set_vexpand(true);
-
-                            let wake_m = EventControllerMotion::new();
-                            let w1 = Rc::clone(&act_wake);
-                            wake_m.connect_motion(move |_, _, _| w1());
-                            bx.add_controller(wake_m);
-
-                            let wake_k = EventControllerKey::new();
-                            let w2 = Rc::clone(&act_wake);
-                            wake_k.connect_key_pressed(move |_, _, _, _| {
-                                w2();
-                                glib::Propagation::Stop
-                            });
-                            curtain.add_controller(wake_k);
-
-                            curtain.set_child(Some(&bx));
-                            curtain.present();
-                            curtains.push(curtain);
+                            curtains.push(create_blackout_curtain(
+                                &app_ref,
+                                &mon,
+                                layer_shell_ok,
+                                Rc::clone(&act_wake),
+                            ));
                         }
                     }
                 }
@@ -579,7 +751,6 @@ fn main() {
                 })
             };
 
-            // Track watched connectors so dynamically hotplugged monitors also get watchers.
             let watched: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
             let attach_watchers: Rc<dyn Fn()> = {
                 let app_ref = app.clone();
@@ -595,43 +766,12 @@ fn main() {
                         if !watched_ref.borrow_mut().insert(conn) {
                             continue;
                         }
-                        let watcher = ApplicationWindow::builder()
-                            .application(&app_ref)
-                            .decorated(false)
-                            .build();
-                        watcher.add_css_class("bdm-watcher");
-                        watcher.init_layer_shell();
-                        watcher.set_layer(Layer::Top);
-                        watcher.set_keyboard_mode(KeyboardMode::None);
-                        watcher.set_namespace(Some("bdm-watcher"));
-                        watcher.set_monitor(Some(&mon));
-                        watcher.set_anchor(Edge::Top, true);
-                        watcher.set_anchor(Edge::Bottom, true);
-                        watcher.set_anchor(Edge::Left, true);
-                        watcher.set_anchor(Edge::Right, true);
-
-                        let surface_box = GtkBox::new(Orientation::Vertical, 0);
-                        surface_box.set_hexpand(true);
-                        surface_box.set_vexpand(true);
-
-                        let motion = EventControllerMotion::new();
-                        let move_enter = Rc::clone(&move_fn);
-                        let act_enter = Rc::clone(&act_fn);
-                        let mon_enter = mon.clone();
-                        motion.connect_enter(move |_, _, _| {
-                            act_enter();
-                            move_enter(&mon_enter);
-                        });
-                        let move_move = Rc::clone(&move_fn);
-                        let act_move = Rc::clone(&act_fn);
-                        let mon_move = mon.clone();
-                        motion.connect_motion(move |_, _, _| {
-                            act_move();
-                            move_move(&mon_move);
-                        });
-                        surface_box.add_controller(motion);
-                        watcher.set_child(Some(&surface_box));
-                        watcher.present();
+                        let _ = create_monitor_watcher(
+                            &app_ref,
+                            &mon,
+                            Rc::clone(&move_fn),
+                            Rc::clone(&act_fn),
+                        );
                     }
                 })
             };
@@ -645,8 +785,6 @@ fn main() {
                 });
             }
 
-            // On Hyprland, also poll cursor coordinates & monitor via direct IPC socket
-            // so the login card follows the pointer and cursor motion wakes DPMS blackout.
             if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
                 let move_poll = Rc::clone(&move_login_to_monitor);
                 let active_poll = Rc::clone(&active_mon_conn);
@@ -674,6 +812,324 @@ fn main() {
         }
     });
 
+    app
+}
+
+fn main() {
+    let cli = parse_args();
+    let mut cfg = Config::load(&cli.config_path).unwrap_or_default();
+    if let Some(pdir) = cli.plugin_dir_override {
+        cfg.greeter.plugin_dirs.insert(0, pdir);
+    }
+
+    let socket_path = std::env::var("BDM_SOCKET").unwrap_or_else(|_| cfg.daemon.socket_path.clone());
+    let backend = Rc::new(if cli.preview {
+        Backend::Preview
+    } else {
+        Backend::Daemon { socket_path }
+    });
+
+    let plugin_host = Rc::new(RefCell::new(
+        PluginHost::new(&cfg, cli.preview).expect("failed to initialize Lua plugin host"),
+    ));
+
+    let app = build_greeter_app(Rc::new(cfg), backend, Rc::clone(&plugin_host), cli.preview);
     app.run_with_args::<&str>(&[]);
     plugin_host.borrow().emit_shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bdm_core::sessions::{SessionEntry, SessionKind};
+    use bdm_core::users::UserEntry;
+    use std::cell::Cell;
+    use std::os::unix::net::UnixListener;
+    use std::thread;
+
+    #[test]
+    fn parses_cli_flags_and_defaults() {
+        let cli = parse_args_from(vec![
+            "--preview".into(),
+            "--config".into(),
+            "/tmp/custom.lua".into(),
+            "--plugin-dir".into(),
+            "/tmp/plugins".into(),
+            "--ignored".into(),
+        ]);
+        assert!(cli.preview);
+        assert_eq!(cli.config_path, PathBuf::from("/tmp/custom.lua"));
+        assert_eq!(cli.plugin_dir_override.as_deref(), Some("/tmp/plugins"));
+
+        let def = parse_args_from(Vec::<String>::new());
+        assert!(!def.preview);
+        assert!(def.plugin_dir_override.is_none());
+    }
+
+    #[test]
+    fn idle_tracker_transitions_into_and_out_of_blackout() {
+        let t0 = Instant::now();
+        let mut tr = IdleTracker::new(t0);
+
+        // Disabled timeout never blacks out
+        assert!(!tr.check_blackout(t0 + Duration::from_secs(9999), 0));
+        // Before timeout does not black out
+        assert!(!tr.check_blackout(t0 + Duration::from_secs(599), 600));
+        // At timeout triggers once
+        assert!(tr.check_blackout(t0 + Duration::from_secs(600), 600));
+        // Second call while already blacked out does not re-trigger
+        assert!(!tr.check_blackout(t0 + Duration::from_secs(700), 600));
+        // Activity wakes from blackout
+        assert!(tr.note_activity(t0 + Duration::from_secs(701)));
+        // Subsequent activity while awake returns false
+        assert!(!tr.note_activity(t0 + Duration::from_secs(705)));
+        // Needs a fresh 600s idle period after wake
+        assert!(!tr.check_blackout(t0 + Duration::from_secs(1200), 600));
+        assert!(tr.check_blackout(t0 + Duration::from_secs(1305), 600));
+    }
+
+    #[test]
+    fn parses_hyprland_cursor_monitor_with_scale_rotation_and_fallback() {
+        let mons = r#"[
+            {"name":"HDMI-A-1","x":0,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":0,"focused":false},
+            {"name":"DP-3","x":2560,"y":0,"width":2560,"height":1440,"scale":1.0,"transform":0,"focused":true},
+            {"name":"DP-2","x":5120,"y":0,"width":3840,"height":2160,"scale":1.5,"transform":1,"focused":false}
+        ]"#;
+
+        // Left monitor
+        assert_eq!(
+            parse_cursor_state_json(r#"{"x":100,"y":200}"#, mons),
+            Some((100, 200, "HDMI-A-1".into()))
+        );
+        // Center monitor
+        assert_eq!(
+            parse_cursor_state_json(r#"{"x":3000,"y":700}"#, mons),
+            Some((3000, 700, "DP-3".into()))
+        );
+        // Right portrait-rotated scaled monitor: logical 1440x2560 at x=5120
+        assert_eq!(
+            parse_cursor_state_json(r#"{"x":5500,"y":2000}"#, mons),
+            Some((5500, 2000, "DP-2".into()))
+        );
+        // Out of bounds falls back to focused monitor (DP-3)
+        assert_eq!(
+            parse_cursor_state_json(r#"{"x":99999,"y":99999}"#, mons),
+            Some((99999, 99999, "DP-3".into()))
+        );
+        // Invalid JSON
+        assert!(parse_cursor_state_json("not json", mons).is_none());
+        assert!(parse_cursor_state_json(r#"{"x":0,"y":0}"#, "not json").is_none());
+    }
+
+    #[test]
+    fn hyprland_ipc_socket_query_and_dpms_dispatch() {
+        let sock_path = std::env::temp_dir().join(format!("bdm_hypr_ipc_test_{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let srv = thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 128];
+                let n = conn.read(&mut buf).unwrap();
+                let cmd = std::str::from_utf8(&buf[..n]).unwrap();
+                let reply = match cmd {
+                    "dispatch dpms off" | "dispatch dpms on" => "ok",
+                    "j/cursorpos" => r#"{"x":10,"y":20}"#,
+                    _ => "err",
+                };
+                conn.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let sp = sock_path.to_string_lossy().into_owned();
+        assert!(hyprland_set_dpms_at(&sp, false));
+        assert!(hyprland_set_dpms_at(&sp, true));
+        assert_eq!(hyprland_ipc_query_at(&sp, "j/cursorpos").as_deref(), Some(r#"{"x":10,"y":20}"#));
+        srv.join().unwrap();
+
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(!hyprland_set_dpms_at(&sp, true));
+    }
+
+    #[test]
+    fn builds_gtk4_login_card_and_exercises_auth_and_power_controls() {
+        // Gracefully skip GTK4 widget assertions in pure headless environments
+        if gtk4::init().is_err() {
+            return;
+        }
+
+        apply_css(&["window { opacity: 0.99; }".into()]);
+        let _ = collect_monitors();
+        let _ = find_monitor_by_connector("NONEXISTENT-OUTPUT-99");
+
+        let mut cfg = Config::default();
+        cfg.greeter.enabled_plugins.clear();
+
+        let state = client::GreeterState {
+            hostname: "dadsdesktop".into(),
+            users: vec![
+                UserEntry {
+                    username: "alice".into(),
+                    display_name: "Alice".into(),
+                    uid: 1001,
+                    gid: 1001,
+                    home: "/home/alice".into(),
+                    shell: "/bin/bash".into(),
+                },
+                UserEntry {
+                    username: "christopher".into(),
+                    display_name: "Christopher".into(),
+                    uid: 1000,
+                    gid: 1000,
+                    home: "/home/christopher".into(),
+                    shell: "/usr/bin/zsh".into(),
+                },
+            ],
+            sessions: vec![
+                SessionEntry {
+                    id: "wayland:hyprland".into(),
+                    name: "Hyprland".into(),
+                    exec: "start-hyprland".into(),
+                    desktop_names: Some("Hyprland".into()),
+                    kind: SessionKind::Wayland,
+                },
+                SessionEntry {
+                    id: "wayland:hyprland-uwsm".into(),
+                    name: "Hyprland (uwsm-managed)".into(),
+                    exec: "uwsm start -e -D Hyprland hyprland.desktop".into(),
+                    desktop_names: Some("Hyprland".into()),
+                    kind: SessionKind::Wayland,
+                },
+            ],
+            last_user: Some("christopher".into()),
+            last_session: Some("wayland:hyprland-uwsm".into()),
+        };
+
+        let host = Rc::new(RefCell::new(PluginHost::new(&cfg, true).unwrap()));
+        let done_flag = Rc::new(Cell::new(false));
+        let done_cb = {
+            let f = Rc::clone(&done_flag);
+            Rc::new(move || f.set(true))
+        };
+
+        let w = build_login_card(
+            &cfg,
+            &state,
+            true,
+            Rc::new(Backend::Preview),
+            Rc::clone(&host),
+            done_cb,
+        );
+
+        // Last user & last session pre-selected
+        assert_eq!(w.user_dropdown.selected(), 1);
+        assert_eq!(w.sess_dropdown.selected(), 1);
+        assert_eq!(w.power_buttons.len(), 3);
+
+        // Clicking power button in preview mode sets status message
+        w.power_buttons[0].emit_clicked();
+        assert!(w.status_lbl.text().contains("Preview mode"));
+
+        // Submitting empty password fails in preview mode
+        w.pass_entry.set_text("");
+        w.login_btn.emit_clicked();
+        assert!(!done_flag.get());
+        assert!(!w.status_lbl.text().is_empty());
+
+        // Submitting non-empty password succeeds in preview mode
+        w.pass_entry.set_text("preview-pass");
+        w.login_btn.emit_clicked();
+        assert!(done_flag.get());
+
+        // Empty user/session lists show validation message
+        let empty_state = client::GreeterState {
+            hostname: "empty".into(),
+            users: Vec::new(),
+            sessions: Vec::new(),
+            last_user: None,
+            last_session: None,
+        };
+        let done_empty = Rc::new(Cell::new(false));
+        let done_empty_cb = {
+            let f = Rc::clone(&done_empty);
+            Rc::new(move || f.set(true))
+        };
+        let w2 = build_login_card(
+            &cfg,
+            &empty_state,
+            false,
+            Rc::new(Backend::Preview),
+            Rc::clone(&host),
+            done_empty_cb,
+        );
+        w2.login_btn.emit_clicked();
+        assert!(!done_empty.get());
+        assert_eq!(w2.status_lbl.text(), "Select a user and session.");
+
+        // Test CapsLock + Esc key handler logic
+        let activity_hits = Cell::new(0);
+        let escaped = Cell::new(false);
+        assert_eq!(
+            handle_greeter_key(
+                gdk::Key::a,
+                gdk::ModifierType::LOCK_MASK,
+                true,
+                &w.caps_lbl,
+                &|| activity_hits.set(activity_hits.get() + 1),
+                &|| escaped.set(true),
+            ),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(w.caps_lbl.text(), "Caps Lock is ON");
+        assert!(!escaped.get());
+
+        assert_eq!(
+            handle_greeter_key(
+                gdk::Key::Escape,
+                gdk::ModifierType::empty(),
+                false,
+                &w.caps_lbl,
+                &|| activity_hits.set(activity_hits.get() + 1),
+                &|| escaped.set(true),
+            ),
+            glib::Propagation::Proceed
+        );
+        assert_eq!(w.caps_lbl.text(), "");
+        assert!(!escaped.get());
+
+        assert_eq!(
+            handle_greeter_key(
+                gdk::Key::Escape,
+                gdk::ModifierType::empty(),
+                true,
+                &w.caps_lbl,
+                &|| activity_hits.set(activity_hits.get() + 1),
+                &|| escaped.set(true),
+            ),
+            glib::Propagation::Stop
+        );
+        assert!(escaped.get());
+        assert_eq!(activity_hits.get(), 3);
+
+        // Smoke-test full GTK4 greeter activation + curtain creation + immediate clean quit
+        let app = build_greeter_app(
+            Rc::new(cfg.clone()),
+            Rc::new(Backend::Preview),
+            Rc::clone(&host),
+            true,
+        );
+        let app_q = app.clone();
+        app.connect_activate(move |a| {
+            if let Some(mon) = collect_monitors().first() {
+                let c = create_blackout_curtain(a, mon, false, Rc::new(|| {}));
+                c.close();
+            }
+            let a_close = app_q.clone();
+            glib::timeout_add_local_once(Duration::from_millis(160), move || {
+                a_close.quit();
+            });
+        });
+        app.run_with_args::<&str>(&[]);
+    }
 }

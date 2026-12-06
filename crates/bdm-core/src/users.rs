@@ -83,4 +83,11 @@ svc:x:1002:1002:Service:/srv:/usr/bin/false
         assert_eq!(users[1].username, "christopher");
         assert_eq!(users[1].display_name, "Christopher Fair");
     }
+
+    #[test]
+    fn ignores_malformed_passwd_lines_and_discovers_system_users() {
+        let sample = "\n# comment\nshort:line\nbaduid:x:abc:1000::/home/a:/bin/bash\nbadgid:x:1001:xyz::/home/b:/bin/bash\nnoshell:x:1002:1002::/home/c:\n";
+        assert!(parse_passwd(sample).is_empty());
+        let _ = discover_users();
+    }
 }

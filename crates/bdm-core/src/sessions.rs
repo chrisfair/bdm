@@ -149,4 +149,38 @@ DesktopNames=Hyprland
         let hidden = "[Desktop Entry]\nName=Old\nExec=foo\nNoDisplay=true\n";
         assert!(parse_desktop_entry("old", hidden, SessionKind::X11).is_none());
     }
+
+    #[test]
+    fn discovers_sessions_in_dir_and_handles_edge_cases() {
+        let dir = std::env::temp_dir().join("bdm_sessions_dir_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("xfce.desktop"),
+            "# comment\n[Other]\nName=Ignored\n\n[Desktop Entry]\nName=Xfce\nName=DuplicateIgnored\nExec=startxfce4\nDesktopNames=XFCE\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("hidden.desktop"),
+            "[Desktop Entry]\nName=Hidden\nExec=foo\nHidden=true\n",
+        )
+        .unwrap();
+        fs::write(dir.join("incomplete.desktop"), "[Desktop Entry]\nName=NoExec\n").unwrap();
+        fs::write(dir.join("readme.txt"), "not a desktop file").unwrap();
+
+        let found = discover_sessions_in_dir(&dir, SessionKind::X11);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "x11:xfce");
+        assert_eq!(found[0].name, "Xfce");
+        assert_eq!(found[0].kind.label(), "X11");
+
+        // Nonexistent dir returns empty
+        assert!(discover_sessions_in_dir(&dir.join("missing"), SessionKind::Wayland).is_empty());
+
+        // Smoke-test system session discovery
+        let _ = discover_sessions();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

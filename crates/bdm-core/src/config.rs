@@ -289,4 +289,69 @@ saver_id = "starfield"
             Some("starfield")
         );
     }
+
+    #[test]
+    fn load_lua_toml_missing_and_invalid_configs() {
+        let dir = std::env::temp_dir().join("bdm_cfg_load_test");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Missing file returns default
+        let missing = dir.join("nope.lua");
+        let def = Config::load(&missing).unwrap();
+        assert_eq!(def.daemon.vt, 1);
+
+        // Lua file returning nil returns default
+        let nil_lua = dir.join("nil.lua");
+        fs::write(&nil_lua, "-- empty config\nreturn nil\n").unwrap();
+        assert_eq!(Config::load(&nil_lua).unwrap().daemon.vt, 1);
+
+        // Valid Lua file
+        let ok_lua = dir.join("ok.lua");
+        fs::write(
+            &ok_lua,
+            "return { daemon = { vt = 3 }, greeter = { blackout_timeout_sec = 120 } }",
+        )
+        .unwrap();
+        let loaded_lua = Config::load(&ok_lua).unwrap();
+        assert_eq!(loaded_lua.daemon.vt, 3);
+        assert_eq!(loaded_lua.greeter.blackout_timeout_sec, 120);
+
+        // Valid TOML file
+        let ok_toml = dir.join("ok.toml");
+        fs::write(&ok_toml, "[daemon]\nvt = 4\n").unwrap();
+        assert_eq!(Config::load(&ok_toml).unwrap().daemon.vt, 4);
+
+        // Invalid Lua syntax
+        let bad_lua = dir.join("bad.lua");
+        fs::write(&bad_lua, "return { daemon = ").unwrap();
+        assert!(Config::load(&bad_lua).is_err());
+
+        // Invalid Lua schema type
+        let bad_type = dir.join("bad_type.lua");
+        fs::write(&bad_type, "return { daemon = { vt = 'not-a-number' } }").unwrap();
+        assert!(Config::load(&bad_type).is_err());
+
+        // Invalid TOML syntax
+        let bad_toml = dir.join("bad.toml");
+        fs::write(&bad_toml, "[daemon\nvt = ???").unwrap();
+        assert!(Config::load(&bad_toml).is_err());
+
+        // default_path returns a path ending in config.lua or config.toml
+        let dp = Config::default_path();
+        assert!(dp.ends_with("config.lua") || dp.ends_with("config.toml"));
+
+        // Verify shipped config/config.lua parses cleanly
+        let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/config.lua");
+        let shipped_cfg = Config::load(&shipped).unwrap();
+        assert_eq!(shipped_cfg.greeter.blackout_timeout_sec, 600);
+        assert_eq!(shipped_cfg.plugins["wscreensavers"]["savers"][0], "bughouse3d");
+        assert_eq!(shipped_cfg.plugins["wscreensavers"]["savers"][1], "surface3d");
+        assert_eq!(
+            shipped_cfg.plugins["wscreensavers"]["savers"][2],
+            "hyperdimension"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

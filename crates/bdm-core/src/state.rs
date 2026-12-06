@@ -43,6 +43,12 @@ mod tests {
         st.save(&path).unwrap();
         let loaded = PersistentState::load(&path);
         assert_eq!(st, loaded);
+
+        // Missing or corrupt files gracefully fall back to defaults
+        assert_eq!(PersistentState::load(&dir.join("missing.json")), PersistentState::default());
+        fs::write(&path, "not valid json").unwrap();
+        assert_eq!(PersistentState::load(&path), PersistentState::default());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

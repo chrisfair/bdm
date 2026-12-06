@@ -347,6 +347,8 @@ fn find_plugin_file(name: &str, dirs: &[String]) -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn loads_lua_plugin_hooks_and_config() {
         let dir = std::env::temp_dir().join("bdm_lua_plugin_test");
@@ -400,6 +402,7 @@ end)
 
     #[test]
     fn write_config_json_respects_preview_and_omits_empty_maps() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join("bdm_write_json_test");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
@@ -446,6 +449,176 @@ end)
         assert_eq!(parsed["enabledSavers"][1], "surface3d");
         assert_eq!(parsed["enabledSavers"][2], "hyperdimension");
         assert!(parsed.get("wallpaperPerMonitor").is_none());
+
+        unsafe {
+            if let Some(v) = prev_xdg {
+                std::env::set_var("XDG_CONFIG_HOME", v);
+            } else {
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn covers_background_spawning_hooks_errors_and_wscreensavers_plugin() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("bdm_plugin_full_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Test spawn_background, kill_background, on_auth_success, on_shutdown, error handling,
+        //    and invalid write_config_json paths.
+        fs::write(
+            dir.join("ops.lua"),
+            r#"
+local spawned_pid = nil
+bdm.on_init(function()
+    assert(bdm.is_preview() == false)
+    local empty_cfg = bdm.plugin_config("nonexistent")
+    assert(type(empty_cfg) == "table")
+
+    local ok_abs, _ = bdm.write_config_json("/etc/evil.json", { a = 1 })
+    assert(not ok_abs)
+    local ok_trav, _ = bdm.write_config_json("../escape.json", { a = 1 })
+    assert(not ok_trav)
+
+    local ok_bad, err_bad = bdm.spawn_background("bdm-nonexistent-binary-xyz", {})
+    assert(not ok_bad and type(err_bad) == "string")
+
+    local ok_bg, pid = bdm.spawn_background("sleep", { "30" })
+    assert(ok_bg and pid > 0)
+    spawned_pid = pid
+end)
+bdm.on_auth_success(function(user)
+    bdm.log("auth_ok:" .. user)
+end)
+bdm.on_shutdown(function()
+    if spawned_pid then
+        bdm.kill_background(spawned_pid)
+        spawned_pid = nil
+    end
+    bdm.log("shutdown_done")
+end)
+"#,
+        )
+        .unwrap();
+
+        // 2. Broken syntax plugin and runtime-error hooks should log and never panic
+        fs::write(dir.join("broken.lua"), "function ???").unwrap();
+        fs::write(
+            dir.join("errhooks.lua"),
+            r#"
+bdm.on_init(function() error("init boom") end)
+bdm.on_monitor_focus(function() error("focus boom") end)
+bdm.on_auth_success(function() error("ok boom") end)
+bdm.on_auth_fail(function() error("fail boom") end)
+bdm.on_shutdown(function() error("shut boom") end)
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.greeter.plugin_dirs = vec![dir.to_string_lossy().into_owned()];
+        cfg.greeter.enabled_plugins = vec![
+            "ops.lua".into(),
+            "broken".into(),
+            "errhooks".into(),
+            "missing_plugin".into(),
+        ];
+
+        let host = PluginHost::new(&cfg, false).unwrap();
+        host.emit_init();
+        host.emit_monitor_focus("DP-2", 2560, 1440);
+        host.emit_auth_success("christopher");
+        host.emit_auth_fail("nope");
+        host.emit_shutdown();
+
+        {
+            let st = host.shared.lock().unwrap();
+            assert!(st.logs.contains(&"auth_ok:christopher".to_string()));
+            assert!(st.logs.contains(&"shutdown_done".to_string()));
+            assert!(st.children.is_empty());
+        }
+
+        // 3. Test real plugins/wscreensavers.lua end-to-end with SFW filtering + saver list
+        let ws_cfg_dir = dir.join("ws_xdg");
+        fs::create_dir_all(&ws_cfg_dir).unwrap();
+        let prev_xdg = std::env::var_os("XDG_CONFIG_HOME");
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &ws_cfg_dir);
+        }
+
+        let repo_plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+        let mut ws_bdm_cfg = Config::default();
+        ws_bdm_cfg.greeter.plugin_dirs = vec![repo_plugins.to_string_lossy().into_owned()];
+        ws_bdm_cfg.greeter.enabled_plugins = vec!["wscreensavers".into()];
+        ws_bdm_cfg.plugins.insert(
+            "wscreensavers".into(),
+            serde_json::json!({
+                "safe_for_work": true,
+                "mode": "wallpaper",
+                "savers": ["bughouse3d", "handsy", "surface3d", "xss_stonerview", "hyperdimension"],
+                "per_monitor": {
+                    "HDMI-A-1": "bughouse3d",
+                    "DP-3": "webcollage",
+                    "DP-2": "hyperdimension",
+                },
+                "cycle_interval_sec": 180,
+                "random": false,
+            }),
+        );
+
+        let ws_host = PluginHost::new(&ws_bdm_cfg, false).unwrap();
+        ws_host.emit_init();
+        ws_host.emit_monitor_focus("DP-2", 2560, 1440);
+        ws_host.emit_auth_fail("bad pass");
+        ws_host.emit_shutdown();
+
+        let written = ws_cfg_dir.join("wscreensavers/config.json");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&written).unwrap()).unwrap();
+        assert_eq!(parsed["safeForWork"], true);
+        assert_eq!(parsed["mode"], "cycle");
+        assert_eq!(parsed["cycleTimeoutMinutes"], 3);
+        assert_eq!(parsed["wallpaperMode"], "per-monitor");
+        assert_eq!(
+            parsed["enabledSavers"],
+            serde_json::json!(["bughouse3d", "surface3d", "hyperdimension"])
+        );
+        assert_eq!(parsed["wallpaperPerMonitor"]["HDMI-A-1"], "bughouse3d");
+        assert_eq!(parsed["wallpaperPerMonitor"]["DP-2"], "hyperdimension");
+        assert!(parsed["wallpaperPerMonitor"].get("DP-3").is_none());
+
+        // 4. Test preview mode skips write_config_json and HOME fallback works when XDG_CONFIG_HOME is unset
+        unsafe {
+            std::env::remove_var("XDG_CONFIG_HOME");
+        }
+        assert!(config_home_dir().is_some());
+
+        let preview_host = PluginHost::new(&ws_bdm_cfg, true).unwrap();
+        preview_host.emit_init();
+        preview_host.emit_shutdown();
+
+        // 5. Drop reaps lingering background child automatically
+        fs::write(
+            dir.join("linger.lua"),
+            r#"
+bdm.on_init(function()
+    bdm.spawn_background("sleep", { "20" })
+end)
+"#,
+        )
+        .unwrap();
+        let mut linger_cfg = Config::default();
+        linger_cfg.greeter.plugin_dirs = vec![dir.to_string_lossy().into_owned()];
+        linger_cfg.greeter.enabled_plugins = vec!["linger".into()];
+        {
+            let linger_host = PluginHost::new(&linger_cfg, true).unwrap();
+            linger_host.emit_init();
+            assert_eq!(linger_host.shared.lock().unwrap().children.len(), 1);
+            // Dropped here -> Drop calls emit_shutdown and reaps child
+        }
 
         unsafe {
             if let Some(v) = prev_xdg {

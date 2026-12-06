@@ -363,3 +363,126 @@ impl Drop for PamSession {
         self.handle = ptr::null_mut();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pam_conversation_handles_all_styles_and_null_guards() {
+        let mut conv_data = Box::new(ConvData {
+            password: CString::new("s3cr3t").unwrap(),
+        });
+        let appdata = (&mut *conv_data as *mut ConvData) as *mut c_void;
+
+        // Invalid args return PAM_CONV_ERR
+        let mut out_resp: *mut PamResponse = ptr::null_mut();
+        assert_eq!(
+            pam_conversation(0, ptr::null_mut(), &mut out_resp, appdata),
+            PAM_CONV_ERR
+        );
+        assert_eq!(
+            pam_conversation(1, ptr::null_mut(), &mut out_resp, appdata),
+            PAM_CONV_ERR
+        );
+        assert_eq!(
+            pam_conversation(1, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+            PAM_CONV_ERR
+        );
+
+        // Exercise ECHO_OFF, ECHO_ON, ERROR_MSG, TEXT_INFO, and unknown style
+        let prompt = CString::new("Password:").unwrap();
+        let msgs = [
+            PamMessage { msg_style: PAM_PROMPT_ECHO_OFF, msg: prompt.as_ptr() },
+            PamMessage { msg_style: PAM_PROMPT_ECHO_ON, msg: prompt.as_ptr() },
+            PamMessage { msg_style: PAM_ERROR_MSG, msg: prompt.as_ptr() },
+            PamMessage { msg_style: PAM_TEXT_INFO, msg: prompt.as_ptr() },
+            PamMessage { msg_style: 99, msg: prompt.as_ptr() },
+        ];
+        let mut msg_ptrs: Vec<*const PamMessage> = msgs.iter().map(|m| m as *const PamMessage).collect();
+
+        let rc = pam_conversation(
+            msg_ptrs.len() as c_int,
+            msg_ptrs.as_mut_ptr(),
+            &mut out_resp,
+            appdata,
+        );
+        assert_eq!(rc, PAM_SUCCESS);
+        assert!(!out_resp.is_null());
+
+        unsafe {
+            for i in 0..msg_ptrs.len() {
+                let r = &*out_resp.add(i);
+                assert_eq!(r.resp_retcode, 0);
+                if i < 2 {
+                    assert!(!r.resp.is_null());
+                    assert_eq!(CStr::from_ptr(r.resp).to_str().unwrap(), "s3cr3t");
+                    libc::free(r.resp as *mut c_void);
+                } else {
+                    assert!(r.resp.is_null());
+                }
+            }
+            libc::free(out_resp as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn rejects_nul_inputs_and_handles_pam_env_and_auth_failure() {
+        assert!(PamSession::verify_credentials("bad\0svc", "u", "p", "/dev/tty1").is_err());
+        assert!(PamSession::verify_credentials("bdm", "bad\0u", "p", "/dev/tty1").is_err());
+        assert!(PamSession::verify_credentials("bdm", "u", "bad\0p", "/dev/tty1").is_err());
+
+        assert!(PamSession::authenticate("bad\0svc", "u", "p", "/dev/tty1", &[]).is_err());
+        assert!(PamSession::authenticate("bdm", "bad\0u", "p", "/dev/tty1", &[]).is_err());
+        assert!(PamSession::authenticate("bdm", "u", "bad\0p", "/dev/tty1", &[]).is_err());
+
+        assert!(PamSession::open_greeter_session("bad\0svc", "greeter", "/dev/tty1", &[]).is_err());
+        assert!(PamSession::open_greeter_session("bdm", "bad\0u", "/dev/tty1", &[]).is_err());
+
+        // Real libpam call for nonexistent user fails cleanly and exercises strerror + Drop
+        let err = PamSession::verify_credentials(
+            "bdm",
+            "bdm_nonexistent_test_user_99999",
+            "wrong",
+            "/dev/tty1",
+        );
+        assert!(err.is_err());
+
+        let err2 = PamSession::authenticate(
+            "bdm",
+            "bdm_nonexistent_test_user_99999",
+            "wrong",
+            "/dev/tty1",
+            &[("XDG_SEAT", "seat0")],
+        );
+        assert!(err2.is_err());
+
+        // Verify env_list() against a real pam_handle_t created via pam_start + pam_putenv
+        let c_svc = CString::new("bdm").unwrap();
+        let c_usr = CString::new("nobody").unwrap();
+        let mut conv_data = Box::new(ConvData {
+            password: CString::new("").unwrap(),
+        });
+        let conv = PamConv {
+            conv: pam_conversation,
+            appdata_ptr: (&mut *conv_data as *mut ConvData) as *mut c_void,
+        };
+        let mut handle: *mut PamHandle = ptr::null_mut();
+        let rc = unsafe { pam_start(c_svc.as_ptr(), c_usr.as_ptr(), &conv, &mut handle) };
+        if rc == PAM_SUCCESS && !handle.is_null() {
+            let sess = PamSession {
+                handle,
+                session_open: false,
+                cred_established: false,
+                _conv_data: conv_data,
+            };
+            let kv = CString::new("BDM_UNIT_TEST=yes").unwrap();
+            unsafe {
+                let _ = pam_putenv(sess.handle, kv.as_ptr());
+            }
+            let envs = sess.env_list();
+            assert!(envs.iter().any(|(k, v)| k == "BDM_UNIT_TEST" && v == "yes"));
+            assert!(!sess.strerror(PAM_CONV_ERR).is_empty());
+        }
+    }
+}
