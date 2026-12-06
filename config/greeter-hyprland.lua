@@ -5,6 +5,11 @@ hl.config({
     misc = {
         disable_hyprland_logo = true,
         disable_splash_rendering = true,
+        disable_watchdog_warning = true,
+        disable_xdg_env_checks = true,
+        disable_hyprland_guiutils_check = true,
+        disable_scale_notification = true,
+        disable_autoreload = true,
         force_default_wallpaper = 0,
         mouse_move_enables_dpms = true,
         key_press_enables_dpms = true,
