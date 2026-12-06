@@ -33,6 +33,9 @@ install: release
 	install -Dm644 systemd/bdm-sysusers.conf "$(DESTDIR)/usr/lib/sysusers.d/bdm.conf"
 	install -Dm644 systemd/bdm-tmpfiles.conf "$(DESTDIR)/usr/lib/tmpfiles.d/bdm.conf"
 	install -Dm644 plugins/wscreensavers.lua "$(DESTDIR)/usr/share/bdm/plugins/wscreensavers.lua"
+	install -Dm644 man/bdm-greeter.1 "$(DESTDIR)$(PREFIX)/share/man/man1/bdm-greeter.1"
+	install -Dm644 man/bdm.conf.5 "$(DESTDIR)$(PREFIX)/share/man/man5/bdm.conf.5"
+	install -Dm644 man/bdmd.8 "$(DESTDIR)$(PREFIX)/share/man/man8/bdmd.8"
 
 deb:
 	bash packaging/deb/build-deb.sh
@@ -48,7 +51,7 @@ tarball: release
 	mkdir -p dist
 	tar --transform='s,^,bdm-$(VERSION)-linux-x86_64/,' -czf "dist/bdm-$(VERSION)-linux-x86_64.tar.gz" \
 		target/release/bdmd target/release/bdm-greeter \
-		config/ systemd/ plugins/ LICENSE README.md Makefile
+		config/ systemd/ plugins/ man/ LICENSE README.md Makefile
 
 clean:
 	cargo clean

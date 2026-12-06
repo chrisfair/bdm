@@ -1,5 +1,5 @@
 Name:           bdm
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Best Display Manager (GTK4/Wayland/X11 with Lua plugins)
 License:        GPL-3.0-or-later
@@ -46,6 +46,9 @@ make install PREFIX=/usr DESTDIR=%{buildroot}
 %{_sysusersdir}/bdm.conf
 %{_tmpfilesdir}/bdm.conf
 %{_datadir}/bdm/plugins/wscreensavers.lua
+%{_mandir}/man1/bdm-greeter.1*
+%{_mandir}/man5/bdm.conf.5*
+%{_mandir}/man8/bdmd.8*
 
 %post
 %systemd_post bdm.service

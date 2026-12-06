@@ -1,0 +1,104 @@
+.TH BDM-GREETER 1 "December 2026" "BDM 0.1.1" "User Commands"
+.SH NAME
+bdm-greeter \- GTK4 layer-shell login greeter for BDM
+.SH SYNOPSIS
+.B bdm-greeter
+.RB [ \-\-config
+.IR PATH ]
+.RB [ \-\-socket
+.IR PATH ]
+.RB [ \-\-plugin-dir
+.IR DIR ]
+.RB [ \-\-preview ]
+.SH DESCRIPTION
+.B bdm-greeter
+is the GTK4 and
+.B gtk4-layer-shell
+login interface for BDM (Best Display Manager).
+It runs inside a minimal Wayland compositor (Hyprland or cage by default)
+spawned by
+.BR bdmd (8)
+and communicates with the daemon over a local Unix socket.
+.PP
+On multi-monitor setups,
+.B bdm-greeter
+displays the login dialog only on the currently active monitor and moves
+it to whichever monitor the pointer enters when
+.I active_monitor_only
+is enabled.
+.PP
+An embedded Lua 5.4 runtime loads enabled plugins from the configured
+plugin directories. The default
+.I wscreensavers
+plugin renders work-friendly live backgrounds across all monitors on the
+Wayland background layer.
+.SH OPTIONS
+.TP
+.BI \-\-config " PATH"
+Path to the configuration file. Defaults to
+.IR /etc/bdm/config.toml .
+.TP
+.BI \-\-socket " PATH"
+Override the
+.BR bdmd (8)
+IPC socket path.
+.TP
+.BI \-\-plugin-dir " DIR"
+Add an extra directory to scan for Lua plugins.
+.TP
+.B \-\-preview
+Run the greeter standalone inside an existing desktop session with mock
+daemon responses for testing themes and plugins without switching VTs.
+.SH LUA PLUGIN API
+Plugins are
+.I .lua
+files placed in
+.I /usr/share/bdm/plugins
+or
+.I /etc/bdm/plugins
+and enabled under
+.B [greeter].enabled_plugins
+in
+.BR bdm.conf (5).
+Each plugin has access to the global
+.B bdm
+table:
+.TP
+.B bdm.on_init(fn)
+Called once when the greeter initializes.
+.TP
+.B bdm.on_monitor_focus(fn)
+Called with
+.I { connector = "..." }
+when the active login monitor changes.
+.TP
+.B bdm.on_auth_fail(fn)
+Called with the failure message when authentication fails.
+.TP
+.B bdm.on_shutdown(fn)
+Called before the greeter exits so plugins can clean up background processes.
+.TP
+.B bdm.plugin_config(name)
+Returns the TOML table from
+.BI [plugins. name ]
+in
+.BR bdm.conf (5).
+.TP
+.B bdm.spawn_background(cmd, args)
+Starts a child process in the background and returns
+.IR ok ,
+.IR pid_or_err .
+.TP
+.B bdm.kill_background(pid)
+Terminates a background process previously started by the plugin.
+.TP
+.B bdm.set_status(msg)
+Displays a status message in the greeter UI.
+.TP
+.B bdm.log(msg)
+Writes a log line to standard error / the systemd journal.
+.SH SEE ALSO
+.BR bdmd (8),
+.BR bdm.conf (5)
+.SH LICENSE
+GPL-3.0-or-later

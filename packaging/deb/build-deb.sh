@@ -11,6 +11,7 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE/DEBIAN"
 
 make -C "$ROOT_DIR" install PREFIX=/usr DESTDIR="$STAGE"
+gzip -9n "$STAGE"/usr/share/man/man*/*
 install -Dm644 "$ROOT_DIR/LICENSE" "$STAGE/usr/share/doc/bdm/copyright"
 
 cat > "$STAGE/DEBIAN/control" <<EOF

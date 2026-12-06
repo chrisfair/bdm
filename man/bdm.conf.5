@@ -1,0 +1,135 @@
+.TH BDM.CONF 5 "December 2026" "BDM 0.1.1" "File Formats"
+.SH NAME
+bdm.conf \- configuration file for BDM (/etc/bdm/config.toml)
+.SH DESCRIPTION
+BDM reads its configuration from
+.I /etc/bdm/config.toml
+in TOML format. All sections and keys have built-in defaults and may be
+omitted.
+.SH SECTIONS
+.SS [daemon]
+.TP
+.B vt
+Virtual terminal number owned by
+.BR bdmd (8).
+Default:
+.IR 1 .
+.TP
+.B socket_path
+Unix domain socket path for greeter IPC.
+Default:
+.IR /run/bdm/bdmd.sock .
+.TP
+.B state_file
+Path where last-used username and session are saved atomically.
+Default:
+.IR /var/lib/bdm/state.json .
+.TP
+.B pam_service
+PAM service name under
+.IR /etc/pam.d/ .
+Default:
+.IR bdm .
+.TP
+.B greeter_user
+Unprivileged system user that runs the greeter compositor and UI.
+Default:
+.IR greeter .
+.TP
+.B restart_delay_ms
+Delay in milliseconds before restarting a crashed greeter compositor.
+Default:
+.IR 500 .
+.SS [compositor]
+.TP
+.B kind
+Compositor preset:
+.I hyprland
+or
+.IR cage .
+Default:
+.IR hyprland .
+.TP
+.B command
+Optional explicit command array overriding the preset command.
+.SS [greeter]
+.TP
+.B plugin_dirs
+Ordered list of directories scanned for
+.I *.lua
+plugins.
+Default:
+.IR ["/usr/share/bdm/plugins", "/etc/bdm/plugins"] .
+.TP
+.B enabled_plugins
+List of plugin names (without
+.IR .lua )
+to load.
+Default:
+.IR ["wscreensavers"] .
+.TP
+.B active_monitor_only
+Show the login card only on the currently focused/active monitor.
+Default:
+.IR true .
+.TP
+.B show_clock
+Display the clock and date on the login card.
+Default:
+.IR true .
+.TP
+.B show_hostname
+Display the machine hostname.
+Default:
+.IR true .
+.TP
+.B show_power_buttons
+Show Suspend, Reboot, and Power Off buttons.
+Default:
+.IR true .
+.TP
+.B remember_last_user
+Pre-select the last logged-in user.
+Default:
+.IR true .
+.TP
+.B remember_last_session
+Pre-select the last used Wayland/X11 session.
+Default:
+.IR true .
+.SS [plugins.wscreensavers]
+.TP
+.B safe_for_work
+Keep login backgrounds work-friendly by blocking screensavers with drug
+references, rude gestures, profanity, or unmoderated internet imagery.
+Default:
+.IR true .
+.TP
+.B saver_id
+Optional specific
+.B wscreensavers
+ID to run. Empty string uses the work-friendly default or cycle.
+Default:
+.IR "" .
+.TP
+.B mode
+Either
+.I wallpaper
+(Wayland background layer-shell across all monitors) or
+.IR saver .
+Default:
+.IR wallpaper .
+.SH FILES
+.TP
+.I /etc/bdm/config.toml
+Primary BDM configuration file.
+.TP
+.I /etc/bdm/greeter-hyprland.conf
+Hyprland configuration used when
+.B [compositor].kind = "hyprland"
+is active.
+.SH SEE ALSO
+.BR bdmd (8),
+.BR bdm-greeter (1)
+.SH LICENSE
+GPL-3.0-or-later

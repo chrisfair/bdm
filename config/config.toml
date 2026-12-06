@@ -30,7 +30,10 @@ remember_last_user = true
 remember_last_session = true
 
 [plugins.wscreensavers]
-# Optional specific saver ID (empty = wscreensavers default/cycle)
+# Keep login backgrounds work-friendly (blocks rude gestures, drug themes,
+# profanity, and unmoderated internet imagery).
+safe_for_work = true
+# Optional specific saver ID (empty = wscreensavers SFW default/cycle)
 saver_id = ""
-# Extra CLI args passed to wscreensavers
+# "wallpaper" (Wayland background layer-shell) or "saver"
 mode = "wallpaper"

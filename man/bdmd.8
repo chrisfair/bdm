@@ -1,0 +1,72 @@
+.TH BDMD 8 "December 2026" "BDM 0.1.1" "System Administration"
+.SH NAME
+bdmd \- Best Display Manager root daemon
+.SH SYNOPSIS
+.B bdmd
+.RB [ \-\-config
+.IR PATH ]
+.SH DESCRIPTION
+.B bdmd
+is the privilege-separated root daemon for BDM (Best Display Manager).
+It manages the login virtual terminal, spawns and supervises the Wayland
+compositor running
+.BR bdm-greeter (1)
+under an unprivileged
+.I greeter
+account, authenticates users over PAM, and launches Wayland or X11 desktop
+sessions.
+.PP
+If the greeter compositor crashes or exits before a user authenticates,
+.B bdmd
+automatically restarts it after
+.I restart_delay_ms
+so the login screen does not drop out from under the user.
+.SH OPTIONS
+.TP
+.BI \-\-config " PATH"
+Path to the TOML configuration file. Defaults to
+.IR /etc/bdm/config.toml .
+.SH SYSTEMD INTEGRATION
+.B bdmd
+ships with
+.I /usr/lib/systemd/system/bdm.service
+declaring
+.BR Alias=display-manager.service ,
+along with
+.I /usr/lib/sysusers.d/bdm.conf
+and
+.IR /usr/lib/tmpfiles.d/bdm.conf .
+.PP
+To select BDM as the active display manager:
+.PP
+.RS
+.EX
+sudo systemctl enable \-\-force bdm.service
+.EE
+.RE
+.SH FILES
+.TP
+.I /etc/bdm/config.toml
+Main daemon, compositor, greeter, and plugin configuration.
+.TP
+.I /etc/bdm/greeter-hyprland.conf
+Default Hyprland configuration used when hosting
+.BR bdm-greeter (1).
+.TP
+.I /etc/pam.d/bdm
+PAM service stack used for user authentication and session setup.
+.TP
+.I /run/bdm/bdmd.sock
+Length-prefixed JSON Unix domain socket used between
+.B bdmd
+and
+.BR bdm-greeter (1).
+.TP
+.I /var/lib/bdm/state.json
+Persisted last-selected username and desktop session.
+.SH SEE ALSO
+.BR bdm-greeter (1),
+.BR bdm.conf (5),
+.BR systemctl (1)
+.SH LICENSE
+GPL-3.0-or-later
