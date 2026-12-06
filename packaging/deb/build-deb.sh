@@ -41,6 +41,9 @@ set -e
 if command -v systemd-sysusers >/dev/null 2>&1; then
     systemd-sysusers /usr/lib/sysusers.d/bdm.conf || true
 fi
+if id greeter >/dev/null 2>&1; then
+    usermod -d /var/lib/bdm/greeter greeter >/dev/null 2>&1 || true
+fi
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
     systemd-tmpfiles --create /usr/lib/tmpfiles.d/bdm.conf || true
 fi

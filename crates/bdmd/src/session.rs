@@ -44,28 +44,59 @@ unsafe fn attach_controlling_tty(tty_cstr: &CString, uid: u32, gid: u32) {
     }
 }
 
-fn resolve_greeter_command(cfg: &Config) -> Vec<String> {
+fn resolve_greeter_command(cfg: &Config, acct: &SystemAccount, greeter_home: &str) -> Vec<String> {
     if cfg.compositor.command.is_some() || cfg.compositor.kind.to_lowercase() != "hyprland" {
         return cfg.compositor.resolved_command();
     }
 
     let lua_cfg = "/etc/bdm/greeter-hyprland.lua";
     if std::path::Path::new(lua_cfg).exists() {
-        if let Ok(out) = Command::new("Hyprland")
+        let runtime_dir = format!("/run/user/{}", acct.uid);
+        let probe_runtime = if std::path::Path::new(&runtime_dir).exists() {
+            runtime_dir
+        } else {
+            greeter_home.to_string()
+        };
+        let uid = acct.uid;
+        let gid = acct.gid;
+
+        let mut probe = Command::new("Hyprland");
+        probe
             .args(["--verify-config", "-c", lua_cfg])
-            .output()
-        {
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if combined.contains("config ok") {
-                return vec![
-                    "Hyprland".into(),
-                    "--config".into(),
-                    lua_cfg.into(),
-                ];
+            .env_clear()
+            .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", greeter_home)
+            .env("XDG_RUNTIME_DIR", &probe_runtime);
+        unsafe {
+            probe.pre_exec(move || {
+                if libc::setgid(gid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setuid(uid) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+
+        match probe.output() {
+            Ok(out) => {
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                if combined.contains("config ok") {
+                    eprintln!("bdmd: detected Lua-config Hyprland; using {lua_cfg}");
+                    return vec!["Hyprland".into(), "--config".into(), lua_cfg.into()];
+                }
+                eprintln!(
+                    "bdmd: Hyprland Lua config probe did not report 'config ok' (status={:?}), falling back to .conf",
+                    out.status.code()
+                );
+            }
+            Err(e) => {
+                eprintln!("bdmd: Hyprland Lua config probe failed ({e}), falling back to .conf");
             }
         }
     }
@@ -79,7 +110,6 @@ pub fn spawn_greeter_compositor(
     cfg: &Config,
     pam_env: &[(String, String)],
 ) -> Result<Child, String> {
-    let args = resolve_greeter_command(cfg);
     let acct = lookup_account(&cfg.daemon.greeter_user)?;
     let vt = cfg.daemon.vt;
     let tty_cstr = CString::new(format!("/dev/tty{vt}")).map_err(|_| "invalid tty path")?;
@@ -87,13 +117,25 @@ pub fn spawn_greeter_compositor(
 
     // Ensure greeter has a writable home directory for Hyprland/GTK/WebKit caches.
     let greeter_home = "/var/lib/bdm/greeter";
-    let _ = std::fs::create_dir_all(greeter_home);
-    if let Ok(c_home) = CString::new(greeter_home) {
-        unsafe {
-            let _ = libc::chown(c_home.as_ptr(), acct.uid, acct.gid);
-            let _ = libc::chmod(c_home.as_ptr(), 0o700);
+    for sub in [
+        greeter_home,
+        "/var/lib/bdm/greeter/.config",
+        "/var/lib/bdm/greeter/.config/dconf",
+        "/var/lib/bdm/greeter/.cache",
+        "/var/lib/bdm/greeter/.local",
+        "/var/lib/bdm/greeter/.local/share",
+    ] {
+        let _ = std::fs::create_dir_all(sub);
+        if let Ok(c_sub) = CString::new(sub) {
+            unsafe {
+                let _ = libc::chown(c_sub.as_ptr(), acct.uid, acct.gid);
+                let _ = libc::chmod(c_sub.as_ptr(), 0o700);
+            }
         }
     }
+
+    let args = resolve_greeter_command(cfg, &acct, greeter_home);
+    eprintln!("bdmd: launching greeter compositor: {args:?}");
 
     let mut cmd = Command::new(&args[0]);
     if args.len() > 1 {
@@ -115,6 +157,10 @@ pub fn spawn_greeter_compositor(
         .env("XDG_SEAT", "seat0")
         .env("XDG_VTNR", vt.to_string())
         .env("XDG_RUNTIME_DIR", format!("/run/user/{}", acct.uid))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/run/user/{}/bus", acct.uid),
+        )
         .current_dir(greeter_home);
 
     for (k, v) in pam_env {
@@ -182,11 +228,18 @@ pub fn spawn_user_session(
         .env("LOGNAME", &user.username)
         .env("SHELL", &user.shell)
         .env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin:/bin")
+        .env("DESKTOP_SESSION", &session.id)
         .env("XDG_SESSION_TYPE", session_type)
         .env("XDG_SESSION_CLASS", "user")
         .env("XDG_SEAT", "seat0")
         .env("XDG_VTNR", vt.to_string())
+        .env("XDG_CONFIG_DIRS", "/etc/xdg")
+        .env("XDG_DATA_DIRS", "/usr/local/share:/usr/share")
         .env("XDG_RUNTIME_DIR", format!("/run/user/{}", user.uid))
+        .env(
+            "DBUS_SESSION_BUS_ADDRESS",
+            format!("unix:path=/run/user/{}/bus", user.uid),
+        )
         .current_dir(&user.home);
 
     if let Some(desktops) = &session.desktop_names {

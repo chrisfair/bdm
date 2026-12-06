@@ -14,5 +14,5 @@ hl.config({
 })
 
 hl.on("hyprland.start", function()
-    hl.exec_cmd("/usr/local/bin/bdm-greeter; hyprctl dispatch exit")
+    hl.exec_cmd("(/usr/local/bin/bdm-greeter 2>&1 | systemd-cat -t bdm-greeter; hyprctl dispatch exit) </dev/null >/dev/null 2>&1 &")
 end)
