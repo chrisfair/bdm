@@ -21,8 +21,7 @@ backup=(
     'etc/pam.d/bdm'
 )
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/chrisfair/${pkgname}/archive/refs/tags/v${pkgver}.tar.gz")
-# NOTE: Replace with live GitHub tag tarball sha256sum ONLY after pushing tag v${pkgver}
-sha256sums=('SKIP')
+sha256sums=('f29deec4c17e632c348c4fbdf1d31dd965c170148a32f2707b4f2d5ca460581b')
 
 build() {
     cd "${srcdir}/${pkgname}-${pkgver}"
