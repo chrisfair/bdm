@@ -1,0 +1,354 @@
+use bdm_core::config::Config;
+use mlua::{Function, Lua, RegistryKey, Table, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub struct PluginSharedState {
+    pub children: HashMap<u32, Child>,
+    pub status_override: Option<String>,
+    pub extra_css: Vec<String>,
+    pub logs: Vec<String>,
+}
+
+pub struct PluginHost {
+    lua: Lua,
+    shared: Arc<Mutex<PluginSharedState>>,
+    on_init: Vec<RegistryKey>,
+    on_monitor_focus: Vec<RegistryKey>,
+    on_auth_success: Vec<RegistryKey>,
+    on_auth_fail: Vec<RegistryKey>,
+    on_shutdown: Vec<RegistryKey>,
+}
+
+fn toml_to_lua(lua: &Lua, val: &toml::Value) -> mlua::Result<Value> {
+    match val {
+        toml::Value::String(s) => Ok(Value::String(lua.create_string(s)?)),
+        toml::Value::Integer(i) => Ok(Value::Integer(*i)),
+        toml::Value::Float(f) => Ok(Value::Number(*f)),
+        toml::Value::Boolean(b) => Ok(Value::Boolean(*b)),
+        toml::Value::Array(arr) => {
+            let tbl = lua.create_table()?;
+            for (idx, item) in arr.iter().enumerate() {
+                tbl.set(idx + 1, toml_to_lua(lua, item)?)?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        toml::Value::Table(map) => {
+            let tbl = lua.create_table()?;
+            for (k, v) in map {
+                tbl.set(k.as_str(), toml_to_lua(lua, v)?)?;
+            }
+            Ok(Value::Table(tbl))
+        }
+        toml::Value::Datetime(dt) => Ok(Value::String(lua.create_string(dt.to_string())?)),
+    }
+}
+
+impl PluginHost {
+    pub fn new(cfg: &Config) -> mlua::Result<Self> {
+        let lua = Lua::new();
+        let shared = Arc::new(Mutex::new(PluginSharedState::default()));
+
+        let on_init_keys: Arc<Mutex<Vec<RegistryKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_focus_keys: Arc<Mutex<Vec<RegistryKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_ok_keys: Arc<Mutex<Vec<RegistryKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_fail_keys: Arc<Mutex<Vec<RegistryKey>>> = Arc::new(Mutex::new(Vec::new()));
+        let on_shut_keys: Arc<Mutex<Vec<RegistryKey>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let bdm_tbl = lua.create_table()?;
+
+        // Hook registrars
+        let reg_hook = |lua: &Lua, target: Arc<Mutex<Vec<RegistryKey>>>| -> mlua::Result<Function> {
+            lua.create_function(move |lua, func: Function| {
+                let key = lua.create_registry_value(func)?;
+                target.lock().unwrap().push(key);
+                Ok(())
+            })
+        };
+
+        bdm_tbl.set("on_init", reg_hook(&lua, Arc::clone(&on_init_keys))?)?;
+        bdm_tbl.set("on_monitor_focus", reg_hook(&lua, Arc::clone(&on_focus_keys))?)?;
+        bdm_tbl.set("on_auth_success", reg_hook(&lua, Arc::clone(&on_ok_keys))?)?;
+        bdm_tbl.set("on_auth_fail", reg_hook(&lua, Arc::clone(&on_fail_keys))?)?;
+        bdm_tbl.set("on_shutdown", reg_hook(&lua, Arc::clone(&on_shut_keys))?)?;
+
+        // bdm.log(msg)
+        {
+            let sh = Arc::clone(&shared);
+            bdm_tbl.set(
+                "log",
+                lua.create_function(move |_, msg: String| {
+                    eprintln!("[bdm-lua] {msg}");
+                    sh.lock().unwrap().logs.push(msg);
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // bdm.set_status(msg)
+        {
+            let sh = Arc::clone(&shared);
+            bdm_tbl.set(
+                "set_status",
+                lua.create_function(move |_, msg: String| {
+                    sh.lock().unwrap().status_override = Some(msg);
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // bdm.set_css(css_str)
+        {
+            let sh = Arc::clone(&shared);
+            bdm_tbl.set(
+                "set_css",
+                lua.create_function(move |_, css: String| {
+                    sh.lock().unwrap().extra_css.push(css);
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        // bdm.plugin_config(name) -> table
+        {
+            let plugin_cfgs = cfg.plugins.clone();
+            bdm_tbl.set(
+                "plugin_config",
+                lua.create_function(move |lua, name: String| {
+                    let tbl = lua.create_table()?;
+                    if let Some(map) = plugin_cfgs.get(&name) {
+                        for (k, v) in map {
+                            tbl.set(k.as_str(), toml_to_lua(lua, v)?)?;
+                        }
+                    }
+                    Ok(tbl)
+                })?,
+            )?;
+        }
+
+        // bdm.spawn_background(cmd, args_table) -> (ok, pid_or_err)
+        {
+            let sh = Arc::clone(&shared);
+            bdm_tbl.set(
+                "spawn_background",
+                lua.create_function(move |lua, (cmd_name, args): (String, Option<Table>)| {
+                    let mut arg_list = Vec::new();
+                    if let Some(tbl) = args {
+                        for pair in tbl.sequence_values::<String>() {
+                            arg_list.push(pair?);
+                        }
+                    }
+                    match Command::new(&cmd_name)
+                        .args(&arg_list)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        Ok(child) => {
+                            let pid = child.id();
+                            sh.lock().unwrap().children.insert(pid, child);
+                            Ok((true, Value::Integer(pid as i64)))
+                        }
+                        Err(e) => Ok((false, Value::String(lua.create_string(e.to_string())?))),
+                    }
+                })?,
+            )?;
+        }
+
+        // bdm.kill_background(pid)
+        {
+            let sh = Arc::clone(&shared);
+            bdm_tbl.set(
+                "kill_background",
+                lua.create_function(move |_, pid: u32| {
+                    if let Some(mut child) = sh.lock().unwrap().children.remove(&pid) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    Ok(())
+                })?,
+            )?;
+        }
+
+        lua.globals().set("bdm", bdm_tbl)?;
+
+        let mut host = Self {
+            lua,
+            shared,
+            on_init: Vec::new(),
+            on_monitor_focus: Vec::new(),
+            on_auth_success: Vec::new(),
+            on_auth_fail: Vec::new(),
+            on_shutdown: Vec::new(),
+        };
+
+        // Load enabled plugins from configured directories
+        for name in &cfg.greeter.enabled_plugins {
+            if let Some(path) = find_plugin_file(name, &cfg.greeter.plugin_dirs) {
+                if let Err(e) = host.load_file(&path) {
+                    eprintln!("[bdm-lua] failed to load {}: {e}", path.display());
+                }
+            }
+        }
+
+        host.on_init = std::mem::take(&mut *on_init_keys.lock().unwrap());
+        host.on_monitor_focus = std::mem::take(&mut *on_focus_keys.lock().unwrap());
+        host.on_auth_success = std::mem::take(&mut *on_ok_keys.lock().unwrap());
+        host.on_auth_fail = std::mem::take(&mut *on_fail_keys.lock().unwrap());
+        host.on_shutdown = std::mem::take(&mut *on_shut_keys.lock().unwrap());
+
+        Ok(host)
+    }
+
+    pub fn load_file(&mut self, path: &Path) -> mlua::Result<()> {
+        let code = fs::read_to_string(path).map_err(mlua::Error::external)?;
+        self.lua
+            .load(&code)
+            .set_name(path.to_string_lossy().as_ref())
+            .exec()
+    }
+
+    pub fn emit_init(&self) {
+        for key in &self.on_init {
+            if let Ok(func) = self.lua.registry_value::<Function>(key) {
+                if let Err(e) = func.call::<()>(()) {
+                    eprintln!("[bdm-lua] on_init error: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn emit_monitor_focus(&self, connector: &str, width: i32, height: i32) {
+        for key in &self.on_monitor_focus {
+            if let Ok(func) = self.lua.registry_value::<Function>(key) {
+                if let Ok(tbl) = self.lua.create_table() {
+                    let _ = tbl.set("connector", connector);
+                    let _ = tbl.set("width", width);
+                    let _ = tbl.set("height", height);
+                    if let Err(e) = func.call::<()>(tbl) {
+                        eprintln!("[bdm-lua] on_monitor_focus error: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn emit_auth_success(&self, username: &str) {
+        for key in &self.on_auth_success {
+            if let Ok(func) = self.lua.registry_value::<Function>(key) {
+                if let Err(e) = func.call::<()>(username) {
+                    eprintln!("[bdm-lua] on_auth_success error: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn emit_auth_fail(&self, reason: &str) {
+        for key in &self.on_auth_fail {
+            if let Ok(func) = self.lua.registry_value::<Function>(key) {
+                if let Err(e) = func.call::<()>(reason) {
+                    eprintln!("[bdm-lua] on_auth_fail error: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn emit_shutdown(&self) {
+        for key in &self.on_shutdown {
+            if let Ok(func) = self.lua.registry_value::<Function>(key) {
+                if let Err(e) = func.call::<()>(()) {
+                    eprintln!("[bdm-lua] on_shutdown error: {e}");
+                }
+            }
+        }
+        let mut st = self.shared.lock().unwrap();
+        for (_, mut child) in st.children.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    pub fn take_status_override(&self) -> Option<String> {
+        self.shared.lock().unwrap().status_override.take()
+    }
+
+    pub fn take_extra_css(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().unwrap().extra_css)
+    }
+}
+
+impl Drop for PluginHost {
+    fn drop(&mut self) {
+        self.emit_shutdown();
+    }
+}
+
+fn find_plugin_file(name: &str, dirs: &[String]) -> Option<PathBuf> {
+    let fname = if name.ends_with(".lua") {
+        name.to_string()
+    } else {
+        format!("{name}.lua")
+    };
+    for dir in dirs {
+        let candidate = Path::new(dir).join(&fname);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_lua_plugin_hooks_and_config() {
+        let dir = std::env::temp_dir().join("bdm_lua_plugin_test");
+        let _ = fs::create_dir_all(&dir);
+        let plugin_path = dir.join("sample.lua");
+        fs::write(
+            &plugin_path,
+            r#"
+bdm.on_init(function()
+    local c = bdm.plugin_config("sample")
+    bdm.log("init:" .. tostring(c.greeting))
+    bdm.set_css("window { opacity: 0.98; }")
+end)
+bdm.on_monitor_focus(function(m)
+    bdm.log("mon:" .. m.connector)
+end)
+bdm.on_auth_fail(function(err)
+    bdm.set_status("custom:" .. err)
+end)
+"#,
+        )
+        .unwrap();
+
+        let mut cfg = Config::default();
+        cfg.greeter.plugin_dirs = vec![dir.to_string_lossy().into_owned()];
+        cfg.greeter.enabled_plugins = vec!["sample".into()];
+        let mut t = toml::Table::new();
+        t.insert("greeting".into(), toml::Value::String("hello".into()));
+        cfg.plugins.insert("sample".into(), t);
+
+        let host = PluginHost::new(&cfg).unwrap();
+        host.emit_init();
+        host.emit_monitor_focus("DP-1", 2560, 1440);
+        host.emit_auth_fail("bad pass");
+
+        assert_eq!(host.take_status_override().as_deref(), Some("custom:bad pass"));
+        assert_eq!(host.take_extra_css(), vec!["window { opacity: 0.98; }"]);
+        {
+            let st = host.shared.lock().unwrap();
+            assert!(st.logs.contains(&"init:hello".to_string()));
+            assert!(st.logs.contains(&"mon:DP-1".to_string()));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

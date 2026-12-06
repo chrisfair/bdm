@@ -1,0 +1,36 @@
+# BDM (Best Display Manager) configuration
+
+[daemon]
+vt = 1
+socket_path = "/run/bdm/bdmd.sock"
+state_file = "/var/lib/bdm/state.json"
+pam_service = "bdm"
+greeter_user = "greeter"
+# How long to wait before restarting a crashed greeter (milliseconds)
+restart_delay_ms = 500
+
+[compositor]
+# Supported presets: "hyprland", "cage", or custom command via `command`
+kind = "hyprland"
+# Override command if needed; otherwise uses preset defaults:
+#   hyprland -> ["Hyprland", "--config", "/etc/bdm/greeter-hyprland.conf"]
+#   cage     -> ["cage", "-s", "--", "/usr/local/bin/bdm-greeter"]
+# command = ["Hyprland", "--config", "/etc/bdm/greeter-hyprland.conf"]
+
+[greeter]
+# Directories scanned in order for *.lua plugins
+plugin_dirs = ["/usr/share/bdm/plugins", "/etc/bdm/plugins"]
+enabled_plugins = ["wscreensavers"]
+# Only display the login dialog on the currently focused/active monitor
+active_monitor_only = true
+show_clock = true
+show_hostname = true
+show_power_buttons = true
+remember_last_user = true
+remember_last_session = true
+
+[plugins.wscreensavers]
+# Optional specific saver ID (empty = wscreensavers default/cycle)
+saver_id = ""
+# Extra CLI args passed to wscreensavers
+mode = "wallpaper"

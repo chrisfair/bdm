@@ -1,0 +1,22 @@
+[workspace]
+members = [
+    "crates/bdm-core",
+    "crates/bdmd",
+    "crates/bdm-greeter",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+libc = "0.2"
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
+gtk4 = { version = "0.10", features = ["v4_12"] }
+gtk4-layer-shell = "0.6"
+chrono = "0.4"
