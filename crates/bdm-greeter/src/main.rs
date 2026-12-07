@@ -10,7 +10,8 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, DropDown,
-    EventControllerKey, EventControllerMotion, Label, Orientation, PasswordEntry, StringList,
+    EventControllerKey, EventControllerMotion, GestureClick, Label, Orientation, PasswordEntry,
+    StringList,
 };
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use plugins::PluginHost;
@@ -65,8 +66,21 @@ fn parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> CliArgs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleWake {
+    show_login: bool,
+    wake_display: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdleAction {
+    hide_login: bool,
+    blackout_display: bool,
+}
+
 struct IdleTracker {
     last_activity: Instant,
+    login_hidden: bool,
     blacked_out: bool,
 }
 
@@ -74,32 +88,39 @@ impl IdleTracker {
     fn new(now: Instant) -> Self {
         Self {
             last_activity: now,
+            login_hidden: false,
             blacked_out: false,
         }
     }
 
-    /// Record user activity; returns true if transitioning out of blackout.
-    fn note_activity(&mut self, now: Instant) -> bool {
+    /// Record user activity; reports whether the login dialog or display needs to wake.
+    fn note_activity(&mut self, now: Instant) -> IdleWake {
         self.last_activity = now;
-        if self.blacked_out {
-            self.blacked_out = false;
-            true
-        } else {
-            false
-        }
+        let wake = IdleWake {
+            show_login: self.login_hidden,
+            wake_display: self.blacked_out,
+        };
+        self.login_hidden = false;
+        self.blacked_out = false;
+        wake
     }
 
-    /// Returns true once when idle duration reaches timeout_secs.
-    fn check_blackout(&mut self, now: Instant, timeout_secs: u64) -> bool {
-        if timeout_secs == 0 || self.blacked_out {
-            return false;
+    /// Evaluates idle timeouts; returns which stage(s) newly triggered.
+    fn check_idle(&mut self, now: Instant, login_hide_secs: u64, blackout_secs: u64) -> IdleAction {
+        let elapsed = now.saturating_duration_since(self.last_activity);
+        let mut action = IdleAction {
+            hide_login: false,
+            blackout_display: false,
+        };
+        if login_hide_secs > 0 && !self.login_hidden && elapsed >= Duration::from_secs(login_hide_secs) {
+            self.login_hidden = true;
+            action.hide_login = true;
         }
-        if now.saturating_duration_since(self.last_activity) >= Duration::from_secs(timeout_secs) {
+        if blackout_secs > 0 && !self.blacked_out && elapsed >= Duration::from_secs(blackout_secs) {
             self.blacked_out = true;
-            true
-        } else {
-            false
+            action.blackout_display = true;
         }
+        action
     }
 }
 
@@ -507,8 +528,10 @@ fn create_blackout_curtain(
 fn create_monitor_watcher(
     app: &Application,
     mon: &gdk::Monitor,
+    preview_flag: bool,
     move_fn: Rc<dyn Fn(&gdk::Monitor)>,
-    act_fn: Rc<dyn Fn()>,
+    act_fn: Rc<dyn Fn(Option<&gdk::Monitor>)>,
+    on_escape: Rc<dyn Fn()>,
 ) -> ApplicationWindow {
     let watcher = ApplicationWindow::builder()
         .application(app)
@@ -534,17 +557,41 @@ fn create_monitor_watcher(
     let act_enter = Rc::clone(&act_fn);
     let mon_enter = mon.clone();
     motion.connect_enter(move |_, _, _| {
-        act_enter();
+        act_enter(Some(&mon_enter));
         move_enter(&mon_enter);
     });
     let move_move = Rc::clone(&move_fn);
     let act_move = Rc::clone(&act_fn);
     let mon_move = mon.clone();
     motion.connect_motion(move |_, _, _| {
-        act_move();
+        act_move(Some(&mon_move));
         move_move(&mon_move);
     });
     surface_box.add_controller(motion);
+
+    let click = GestureClick::new();
+    let move_click = Rc::clone(&move_fn);
+    let act_click = Rc::clone(&act_fn);
+    let mon_click = mon.clone();
+    click.connect_pressed(move |_, _, _, _| {
+        act_click(Some(&mon_click));
+        move_click(&mon_click);
+    });
+    surface_box.add_controller(click);
+
+    let wake_key = EventControllerKey::new();
+    let act_key = Rc::clone(&act_fn);
+    let esc_cb = Rc::clone(&on_escape);
+    wake_key.connect_key_pressed(move |_, keyval, _, _| {
+        if preview_flag && keyval == gdk::Key::Escape {
+            esc_cb();
+            return glib::Propagation::Stop;
+        }
+        act_key(None);
+        glib::Propagation::Stop
+    });
+    watcher.add_controller(wake_key);
+
     watcher.set_child(Some(&surface_box));
     watcher.present();
     watcher
@@ -635,53 +682,112 @@ fn build_greeter_app(
         let pass_entry = widgets.pass_entry;
         let caps_lbl = widgets.caps_lbl;
 
-        // Idle blackout / DPMS management
+        // Idle auto-hide & DPMS blackout management
         let idle_tracker = Rc::new(RefCell::new(IdleTracker::new(Instant::now())));
         let blackout_windows: Rc<RefCell<Vec<ApplicationWindow>>> = Rc::new(RefCell::new(Vec::new()));
+        let watcher_windows: Rc<RefCell<Vec<ApplicationWindow>>> = Rc::new(RefCell::new(Vec::new()));
 
-        let note_activity: Rc<dyn Fn()> = {
+        let move_login_to_monitor: Rc<dyn Fn(&gdk::Monitor)> = {
+            let login_ref = login_win.clone();
+            let pass_ref = pass_entry.clone();
+            let host_ref = Rc::clone(&host_activate);
+            let active_ref = Rc::clone(&active_mon_conn);
+            Rc::new(move |mon: &gdk::Monitor| {
+                if !layer_shell_ok {
+                    return;
+                }
+                let conn = mon
+                    .connector()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| "monitor".into());
+                if active_ref.borrow().as_deref() == Some(conn.as_str()) {
+                    return;
+                }
+                *active_ref.borrow_mut() = Some(conn.clone());
+                // libgtk4-layer-shell remaps the layer surface onto the new output cleanly.
+                login_ref.set_monitor(Some(mon));
+                if login_ref.is_visible() {
+                    pass_ref.grab_focus();
+                }
+                let geo = mon.geometry();
+                host_ref
+                    .borrow()
+                    .emit_monitor_focus(&conn, geo.width(), geo.height());
+            })
+        };
+
+        let note_activity: Rc<dyn Fn(Option<&gdk::Monitor>)> = {
             let tracker_ref = Rc::clone(&idle_tracker);
             let wins_ref = Rc::clone(&blackout_windows);
+            let watchers_ref = Rc::clone(&watcher_windows);
+            let login_ref = login_win.clone();
             let pass_ref = pass_entry.clone();
-            Rc::new(move || {
-                if tracker_ref.borrow_mut().note_activity(Instant::now()) {
+            let move_ref = Rc::clone(&move_login_to_monitor);
+            Rc::new(move |target_mon: Option<&gdk::Monitor>| {
+                let wake = tracker_ref.borrow_mut().note_activity(Instant::now());
+                if wake.wake_display {
                     let _ = hyprland_set_dpms(true);
                     for w in wins_ref.borrow_mut().drain(..) {
                         w.close();
                     }
-                    pass_ref.grab_focus();
                     eprintln!("bdm-greeter: display woke on user activity");
+                }
+                if wake.show_login {
+                    for w in watchers_ref.borrow().iter() {
+                        if layer_shell_ok {
+                            w.set_keyboard_mode(KeyboardMode::None);
+                        }
+                    }
+                    let resolved_mon = target_mon.cloned().or_else(|| {
+                        hyprland_cursor_monitor().and_then(|c| find_monitor_by_connector(&c))
+                    });
+                    if let Some(mon) = resolved_mon.as_ref() {
+                        move_ref(mon);
+                    }
+                    login_ref.set_visible(true);
+                    login_ref.present();
+                    pass_ref.grab_focus();
                 }
             })
         };
 
-        // Track mouse motion over the login card itself as activity
+        // Track mouse motion and clicks over the login card itself as activity
         {
             let login_motion = EventControllerMotion::new();
             let act_enter = Rc::clone(&note_activity);
-            login_motion.connect_enter(move |_, _, _| act_enter());
+            login_motion.connect_enter(move |_, _, _| act_enter(None));
             let act_move = Rc::clone(&note_activity);
-            login_motion.connect_motion(move |_, _, _| act_move());
+            login_motion.connect_motion(move |_, _, _| act_move(None));
             login_win.add_controller(login_motion);
+
+            let login_click = GestureClick::new();
+            let act_click = Rc::clone(&note_activity);
+            login_click.connect_pressed(move |_, _, _, _| act_click(None));
+            login_win.add_controller(login_click);
         }
+
+        let on_preview_escape: Rc<dyn Fn()> = {
+            let app_esc = app.clone();
+            let host_esc = Rc::clone(&host_activate);
+            Rc::new(move || {
+                host_esc.borrow().emit_shutdown();
+                app_esc.quit();
+            })
+        };
 
         // Keyboard controller: Esc exits in preview mode; update CapsLock warning & activity
         let key_ctrl = EventControllerKey::new();
-        let app_esc = app.clone();
-        let host_esc = Rc::clone(&host_activate);
         let caps_key = caps_lbl.clone();
         let act_key = Rc::clone(&note_activity);
+        let esc_key = Rc::clone(&on_preview_escape);
         key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
             handle_greeter_key(
                 keyval,
                 state,
                 preview_flag,
                 &caps_key,
-                &*act_key,
-                &|| {
-                    host_esc.borrow().emit_shutdown();
-                    app_esc.quit();
-                },
+                &|| act_key(None),
+                &*esc_key,
             )
         });
         login_win.add_controller(key_ctrl);
@@ -690,31 +796,53 @@ fn build_greeter_app(
         login_win.present();
         pass_entry.grab_focus();
 
-        // Idle blackout timer (disabled in --preview or when blackout_timeout_sec == 0)
-        if !preview_flag && cfg_activate.greeter.blackout_timeout_sec > 0 {
-            let timeout_secs = cfg_activate.greeter.blackout_timeout_sec;
+        // Idle timer:
+        //   1) Hides the login card after `login_hide_timeout_sec` (default 5s) so
+        //      screensavers run unobstructed; touching mouse or keys brings it back
+        //      on whichever monitor the pointer is on.
+        //   2) Powers off / blacks out monitors after `blackout_timeout_sec` (disabled in --preview).
+        let login_hide_secs = cfg_activate.greeter.login_hide_timeout_sec;
+        let blackout_secs = if preview_flag {
+            0
+        } else {
+            cfg_activate.greeter.blackout_timeout_sec
+        };
+        if login_hide_secs > 0 || blackout_secs > 0 {
             let mode = cfg_activate.greeter.blackout_mode.to_lowercase();
             let tracker_ref = Rc::clone(&idle_tracker);
             let wins_ref = Rc::clone(&blackout_windows);
+            let watchers_ref = Rc::clone(&watcher_windows);
+            let login_ref = login_win.clone();
             let app_ref = app.clone();
             let act_wake = Rc::clone(&note_activity);
             glib::timeout_add_seconds_local(1, move || {
-                if tracker_ref
-                    .borrow_mut()
-                    .check_blackout(Instant::now(), timeout_secs)
-                {
+                let action = tracker_ref.borrow_mut().check_idle(
+                    Instant::now(),
+                    login_hide_secs,
+                    blackout_secs,
+                );
+                if action.hide_login {
+                    login_ref.set_visible(false);
+                    if layer_shell_ok {
+                        if let Some(first_watcher) = watchers_ref.borrow().first() {
+                            first_watcher.set_keyboard_mode(KeyboardMode::Exclusive);
+                        }
+                    }
+                }
+                if action.blackout_display {
                     eprintln!(
-                        "bdm-greeter: idle timeout ({timeout_secs}s) reached, blacking out display (mode={mode})"
+                        "bdm-greeter: idle timeout ({blackout_secs}s) reached, blacking out display (mode={mode})"
                     );
                     let used_dpms = mode != "blank" && hyprland_set_dpms(false);
                     if !used_dpms && layer_shell_ok {
                         let mut curtains = wins_ref.borrow_mut();
                         for mon in collect_monitors() {
+                            let wake_curtain = Rc::clone(&act_wake);
                             curtains.push(create_blackout_curtain(
                                 &app_ref,
                                 &mon,
                                 layer_shell_ok,
-                                Rc::clone(&act_wake),
+                                Rc::new(move || wake_curtain(None)),
                             ));
                         }
                     }
@@ -723,40 +851,18 @@ fn build_greeter_app(
             });
         }
 
-        // Multi-monitor active-screen tracking:
-        // Move the login dialog cleanly to whichever monitor the mouse pointer is on,
-        // leaving all other monitors completely clear for wscreensavers.
-        if layer_shell_ok && cfg_activate.greeter.active_monitor_only {
-            let move_login_to_monitor: Rc<dyn Fn(&gdk::Monitor)> = {
-                let login_ref = login_win.clone();
-                let pass_ref = pass_entry.clone();
-                let host_ref = Rc::clone(&host_activate);
-                let active_ref = Rc::clone(&active_mon_conn);
-                Rc::new(move |mon: &gdk::Monitor| {
-                    let conn = mon
-                        .connector()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| "monitor".into());
-                    if active_ref.borrow().as_deref() == Some(conn.as_str()) {
-                        return;
-                    }
-                    *active_ref.borrow_mut() = Some(conn.clone());
-                    // libgtk4-layer-shell remaps the layer surface onto the new output cleanly.
-                    login_ref.set_monitor(Some(mon));
-                    pass_ref.grab_focus();
-                    let geo = mon.geometry();
-                    host_ref
-                        .borrow()
-                        .emit_monitor_focus(&conn, geo.width(), geo.height());
-                })
-            };
-
+        // Multi-monitor active-screen & pointer wake tracking:
+        // Place transparent pointer watchers on every monitor so moving the mouse
+        // wakes a hidden login card and moves it to whichever monitor the pointer is on.
+        if layer_shell_ok && (cfg_activate.greeter.active_monitor_only || login_hide_secs > 0) {
             let watched: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
             let attach_watchers: Rc<dyn Fn()> = {
                 let app_ref = app.clone();
                 let watched_ref = Rc::clone(&watched);
+                let watchers_store = Rc::clone(&watcher_windows);
                 let move_fn = Rc::clone(&move_login_to_monitor);
                 let act_fn = Rc::clone(&note_activity);
+                let esc_fn = Rc::clone(&on_preview_escape);
                 Rc::new(move || {
                     for mon in collect_monitors() {
                         let conn = mon
@@ -766,12 +872,15 @@ fn build_greeter_app(
                         if !watched_ref.borrow_mut().insert(conn) {
                             continue;
                         }
-                        let _ = create_monitor_watcher(
+                        let w = create_monitor_watcher(
                             &app_ref,
                             &mon,
+                            preview_flag,
                             Rc::clone(&move_fn),
                             Rc::clone(&act_fn),
+                            Rc::clone(&esc_fn),
                         );
+                        watchers_store.borrow_mut().push(w);
                     }
                 })
             };
@@ -789,6 +898,7 @@ fn build_greeter_app(
                 let move_poll = Rc::clone(&move_login_to_monitor);
                 let active_poll = Rc::clone(&active_mon_conn);
                 let act_poll = Rc::clone(&note_activity);
+                let active_only = cfg_activate.greeter.active_monitor_only;
                 let last_pos: Rc<RefCell<Option<(i64, i64)>>> = Rc::new(RefCell::new(None));
                 glib::timeout_add_local(Duration::from_millis(120), move || {
                     if let Some((cx, cy, conn)) = hyprland_cursor_state() {
@@ -797,12 +907,13 @@ fn build_greeter_app(
                             None => false,
                         };
                         *last_pos.borrow_mut() = Some((cx, cy));
+                        let cursor_mon = find_monitor_by_connector(&conn);
                         if moved {
-                            act_poll();
+                            act_poll(cursor_mon.as_ref());
                         }
-                        if active_poll.borrow().as_deref() != Some(conn.as_str()) {
-                            if let Some(mon) = find_monitor_by_connector(&conn) {
-                                move_poll(&mon);
+                        if active_only && active_poll.borrow().as_deref() != Some(conn.as_str()) {
+                            if let Some(mon) = cursor_mon.as_ref() {
+                                move_poll(mon);
                             }
                         }
                     }
@@ -871,21 +982,70 @@ mod tests {
         let t0 = Instant::now();
         let mut tr = IdleTracker::new(t0);
 
-        // Disabled timeout never blacks out
-        assert!(!tr.check_blackout(t0 + Duration::from_secs(9999), 0));
-        // Before timeout does not black out
-        assert!(!tr.check_blackout(t0 + Duration::from_secs(599), 600));
-        // At timeout triggers once
-        assert!(tr.check_blackout(t0 + Duration::from_secs(600), 600));
-        // Second call while already blacked out does not re-trigger
-        assert!(!tr.check_blackout(t0 + Duration::from_secs(700), 600));
-        // Activity wakes from blackout
-        assert!(tr.note_activity(t0 + Duration::from_secs(701)));
-        // Subsequent activity while awake returns false
-        assert!(!tr.note_activity(t0 + Duration::from_secs(705)));
-        // Needs a fresh 600s idle period after wake
-        assert!(!tr.check_blackout(t0 + Duration::from_secs(1200), 600));
-        assert!(tr.check_blackout(t0 + Duration::from_secs(1305), 600));
+        // Disabled timeouts never fire
+        assert_eq!(
+            tr.check_idle(t0 + Duration::from_secs(9999), 0, 0),
+            IdleAction {
+                hide_login: false,
+                blackout_display: false,
+            }
+        );
+        // Before 5s does not hide login card
+        assert_eq!(
+            tr.check_idle(t0 + Duration::from_secs(4), 5, 600),
+            IdleAction {
+                hide_login: false,
+                blackout_display: false,
+            }
+        );
+        // At 5s hides login card only
+        assert_eq!(
+            tr.check_idle(t0 + Duration::from_secs(5), 5, 600),
+            IdleAction {
+                hide_login: true,
+                blackout_display: false,
+            }
+        );
+        // Subsequent check at 10s does not re-hide
+        assert_eq!(
+            tr.check_idle(t0 + Duration::from_secs(10), 5, 600),
+            IdleAction {
+                hide_login: false,
+                blackout_display: false,
+            }
+        );
+        // Touching mouse/keys wakes login card (display was still on)
+        assert_eq!(
+            tr.note_activity(t0 + Duration::from_secs(11)),
+            IdleWake {
+                show_login: true,
+                wake_display: false,
+            }
+        );
+        // Second activity while awake is a no-op
+        assert_eq!(
+            tr.note_activity(t0 + Duration::from_secs(12)),
+            IdleWake {
+                show_login: false,
+                wake_display: false,
+            }
+        );
+        // Long idle triggers both login hide and DPMS blackout
+        assert_eq!(
+            tr.check_idle(t0 + Duration::from_secs(620), 5, 600),
+            IdleAction {
+                hide_login: true,
+                blackout_display: true,
+            }
+        );
+        // Activity wakes both display and login card
+        assert_eq!(
+            tr.note_activity(t0 + Duration::from_secs(625)),
+            IdleWake {
+                show_login: true,
+                wake_display: true,
+            }
+        );
     }
 
     #[test]

@@ -16,6 +16,9 @@ if [[ ! -x "${LLVM_BIN}/llvm-cov" || ! -x "${LLVM_BIN}/llvm-profdata" ]]; then
 fi
 
 rm -rf "${COV_DIR}/profraw" "${COV_DIR}/bdm.profdata"
+rm -f "${COV_DIR}/target/debug/deps/"bdm_core-* \
+      "${COV_DIR}/target/debug/deps/"bdm_greeter-* \
+      "${COV_DIR}/target/debug/deps/"bdmd-*
 mkdir -p "${COV_DIR}/profraw"
 
 TEST_CMD=(cargo test --workspace -- --test-threads=1)

@@ -1,4 +1,4 @@
-.TH BDM.CONF 5 "December 2026" "BDM 0.2.2" "File Formats"
+.TH BDM.CONF 5 "December 2026" "BDM 0.2.3" "File Formats"
 .SH NAME
 bdm.conf \- Lua configuration file for BDM (/etc/bdm/config.lua)
 .SH DESCRIPTION
@@ -99,6 +99,15 @@ Default:
 Pre-select the last used Wayland/X11 session.
 Default:
 .IR true .
+.TP
+.B login_hide_timeout_sec
+Seconds of inactivity before hiding the login dialog so the screensavers
+display unobstructed across all monitors. Moving the mouse or pressing a
+key brings the dialog back on whichever monitor the pointer is on. Set to
+.I 0
+to keep the login dialog always visible.
+Default:
+.IR 5 .
 .TP
 .B blackout_timeout_sec
 Seconds of inactivity before blacking out or powering off the display

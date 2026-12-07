@@ -11,8 +11,8 @@ window.bdm-blackout {
 }
 
 .bdm-card {
-    background-color: rgba(15, 19, 28, 0.84);
-    border: 1px solid rgba(130, 175, 255, 0.28);
+    background-color: rgba(15, 19, 28, 0.88);
+    border: 1px solid rgba(130, 175, 255, 0.34);
     border-radius: 16px;
     padding: 28px 34px;
     min-width: 380px;
@@ -28,19 +28,20 @@ window.bdm-blackout {
 
 .bdm-date {
     font-size: 14px;
-    color: #9cb2d4;
+    color: #b4c7e4;
     margin-bottom: 12px;
 }
 
 .bdm-hostname {
     font-size: 12px;
-    color: #7ea6e0;
+    color: #8cb4ec;
     margin-bottom: 16px;
 }
 
 .bdm-label {
     font-size: 12px;
-    color: #a8b7ce;
+    font-weight: 600;
+    color: #c5d4ea;
     margin-top: 6px;
     margin-bottom: 4px;
 }
@@ -56,19 +57,70 @@ window.bdm-blackout {
     color: #ffd166;
 }
 
+.bdm-card dropdown > button,
+.bdm-card entry {
+    background-image: none;
+    background-color: rgba(24, 32, 48, 0.94);
+    border: 1px solid rgba(130, 165, 220, 0.42);
+    color: #f3f7ff;
+    border-radius: 8px;
+}
+
+.bdm-card dropdown > button label {
+    color: #f3f7ff;
+}
+
 button.bdm-login {
-    background: linear-gradient(135deg, #3b82f6, #2563eb);
+    background-image: linear-gradient(135deg, #3b82f6, #2563eb);
+    background-color: #2563eb;
+    border: 1px solid rgba(147, 197, 253, 0.45);
     color: #ffffff;
     font-weight: 600;
     border-radius: 8px;
-    padding: 8px 16px;
+    padding: 9px 16px;
     margin-top: 12px;
+    text-shadow: none;
+}
+
+button.bdm-login label {
+    color: #ffffff;
+}
+
+button.bdm-login:hover {
+    background-image: linear-gradient(135deg, #60a5fa, #3b82f6);
+    background-color: #3b82f6;
 }
 
 button.bdm-power {
-    background-color: rgba(255, 255, 255, 0.07);
-    color: #d6e2f5;
+    background-image: none;
+    background-color: rgba(34, 44, 64, 0.94);
+    border: 1px solid rgba(154, 184, 232, 0.52);
+    color: #f3f7ff;
+    font-weight: 600;
     border-radius: 8px;
-    padding: 6px 12px;
-    font-size: 12px;
+    padding: 7px 14px;
+    font-size: 13px;
+    text-shadow: none;
+}
+
+button.bdm-power label {
+    color: #f3f7ff;
+}
+
+button.bdm-power:hover {
+    background-image: none;
+    background-color: rgba(58, 78, 118, 0.98);
+    border-color: rgba(186, 214, 255, 0.82);
+    color: #ffffff;
+}
+
+button.bdm-power:hover label {
+    color: #ffffff;
+}
+
+button.bdm-power:active {
+    background-image: none;
+    background-color: rgba(37, 99, 235, 0.96);
+    border-color: rgba(191, 219, 254, 0.9);
+    color: #ffffff;
 }

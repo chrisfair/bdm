@@ -106,6 +106,10 @@ pub struct GreeterConfig {
     pub remember_last_user: bool,
     #[serde(default = "default_true")]
     pub remember_last_session: bool,
+    /// Seconds of inactivity before hiding the login dialog to show unobstructed
+    /// screensavers (0 disables auto-hiding; waking brings it back on the cursor's monitor).
+    #[serde(default = "default_login_hide_timeout_sec")]
+    pub login_hide_timeout_sec: u64,
     /// Seconds of inactivity before blacking out / powering off the display (0 disables).
     #[serde(default = "default_blackout_timeout_sec")]
     pub blackout_timeout_sec: u64,
@@ -125,6 +129,7 @@ impl Default for GreeterConfig {
             show_power_buttons: true,
             remember_last_user: true,
             remember_last_session: true,
+            login_hide_timeout_sec: default_login_hide_timeout_sec(),
             blackout_timeout_sec: default_blackout_timeout_sec(),
             blackout_mode: default_blackout_mode(),
         }
@@ -203,6 +208,7 @@ fn default_plugin_dirs() -> Vec<String> {
 }
 fn default_enabled_plugins() -> Vec<String> { vec!["wscreensavers".into()] }
 fn default_true() -> bool { true }
+fn default_login_hide_timeout_sec() -> u64 { 5 }
 fn default_blackout_timeout_sec() -> u64 { 600 }
 fn default_blackout_mode() -> String { "dpms".into() }
 
@@ -214,6 +220,7 @@ mod tests {
     fn default_config_and_compositor_presets() {
         let cfg = Config::default();
         assert_eq!(cfg.daemon.vt, 1);
+        assert_eq!(cfg.greeter.login_hide_timeout_sec, 5);
         assert_eq!(cfg.greeter.blackout_timeout_sec, 600);
         assert_eq!(cfg.greeter.blackout_mode, "dpms");
         assert_eq!(cfg.compositor.resolved_command()[0], "Hyprland");
@@ -344,6 +351,7 @@ saver_id = "starfield"
         // Verify shipped config/config.lua parses cleanly
         let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/config.lua");
         let shipped_cfg = Config::load(&shipped).unwrap();
+        assert_eq!(shipped_cfg.greeter.login_hide_timeout_sec, 5);
         assert_eq!(shipped_cfg.greeter.blackout_timeout_sec, 600);
         assert_eq!(shipped_cfg.plugins["wscreensavers"]["savers"][0], "bughouse3d");
         assert_eq!(shipped_cfg.plugins["wscreensavers"]["savers"][1], "surface3d");

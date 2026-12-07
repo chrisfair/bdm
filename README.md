@@ -16,6 +16,7 @@ BDM reads `/etc/bdm/config.lua` (with legacy `/etc/bdm/config.toml` still accept
 return {
     greeter = {
         active_monitor_only = true,
+        login_hide_timeout_sec = 5, -- auto-hide login card after 5s idle (0 disables)
         blackout_timeout_sec = 600, -- 0 disables display blackout
         blackout_mode = "dpms",     -- "dpms" or "blank"
     },

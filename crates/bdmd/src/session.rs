@@ -141,6 +141,7 @@ pub(crate) fn build_greeter_command(
         .env("XDG_SESSION_CLASS", "greeter")
         .env("XDG_SEAT", "seat0")
         .env("XDG_VTNR", cfg.daemon.vt.to_string())
+        .env("GTK_THEME", "Adwaita:dark")
         .env("XDG_RUNTIME_DIR", format!("/run/user/{}", acct.uid))
         .env(
             "DBUS_SESSION_BUS_ADDRESS",
