@@ -457,7 +457,15 @@ mod tests {
         );
         assert!(err2.is_err());
 
-        // Verify env_list() against a real pam_handle_t created via pam_start + pam_putenv
+        let err3 = PamSession::open_greeter_session(
+            "bdm",
+            "bdm_nonexistent_test_user_99999",
+            "/dev/tty1",
+            &[("XDG_SESSION_CLASS", "greeter")],
+        );
+        assert!(err3.is_err());
+
+        // Verify env_list() and open_session() against a real pam_handle_t created via pam_start + pam_putenv
         let c_svc = CString::new("bdm").unwrap();
         let c_usr = CString::new("nobody").unwrap();
         let mut conv_data = Box::new(ConvData {
@@ -470,7 +478,7 @@ mod tests {
         let mut handle: *mut PamHandle = ptr::null_mut();
         let rc = unsafe { pam_start(c_svc.as_ptr(), c_usr.as_ptr(), &conv, &mut handle) };
         if rc == PAM_SUCCESS && !handle.is_null() {
-            let sess = PamSession {
+            let mut sess = PamSession {
                 handle,
                 session_open: false,
                 cred_established: false,
@@ -483,6 +491,11 @@ mod tests {
             let envs = sess.env_list();
             assert!(envs.iter().any(|(k, v)| k == "BDM_UNIT_TEST" && v == "yes"));
             assert!(!sess.strerror(PAM_CONV_ERR).is_empty());
+            // Unprivileged open_session fails cleanly; setting session_open exercises idempotent guard
+            let _ = sess.open_session();
+            sess.session_open = true;
+            assert!(sess.open_session().is_ok());
+            sess.session_open = false;
         }
     }
 }

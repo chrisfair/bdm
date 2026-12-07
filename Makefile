@@ -17,7 +17,7 @@ test:
 	cargo test --workspace
 
 coverage:
-	bash scripts/run-coverage.sh 80
+	bash scripts/run-coverage.sh 85
 
 preview:
 	cargo run -p bdm-greeter -- --preview --plugin-dir ./plugins --config ./config/config.lua

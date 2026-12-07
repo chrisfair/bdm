@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COV_DIR="${ROOT_DIR}/target/coverage"
-MIN_LINES="${1:-80}"
+MIN_LINES="${1:-85}"
 
 SYSROOT="$(rustc --print sysroot)"
 HOST="$(rustc -vV | awk '/^host:/ {print $2}')"

@@ -59,11 +59,26 @@ pub(crate) fn resolve_greeter_command(
     acct: &SystemAccount,
     greeter_home: &str,
 ) -> Vec<String> {
+    resolve_greeter_command_with(
+        cfg,
+        acct,
+        greeter_home,
+        "Hyprland",
+        "/etc/bdm/greeter-hyprland.lua",
+    )
+}
+
+pub(crate) fn resolve_greeter_command_with(
+    cfg: &Config,
+    acct: &SystemAccount,
+    greeter_home: &str,
+    hyprland_bin: &str,
+    lua_cfg: &str,
+) -> Vec<String> {
     if cfg.compositor.command.is_some() || cfg.compositor.kind.to_lowercase() != "hyprland" {
         return cfg.compositor.resolved_command();
     }
 
-    let lua_cfg = "/etc/bdm/greeter-hyprland.lua";
     if std::path::Path::new(lua_cfg).exists() {
         let runtime_dir = format!("/run/user/{}", acct.uid);
         let probe_runtime = if std::path::Path::new(&runtime_dir).exists() {
@@ -74,7 +89,7 @@ pub(crate) fn resolve_greeter_command(
         let uid = acct.uid;
         let gid = acct.gid;
 
-        let mut probe = Command::new("Hyprland");
+        let mut probe = Command::new(hyprland_bin);
         probe
             .args(["--verify-config", "-c", lua_cfg])
             .env_clear()
@@ -99,7 +114,7 @@ pub(crate) fn resolve_greeter_command(
             Ok(out) => {
                 if parse_hyprland_verify_output(&out.stdout, &out.stderr) {
                     eprintln!("bdmd: detected Lua-config Hyprland; using {lua_cfg}");
-                    return vec!["Hyprland".into(), "--config".into(), lua_cfg.into()];
+                    return vec![hyprland_bin.into(), "--config".into(), lua_cfg.into()];
                 }
                 eprintln!(
                     "bdmd: Hyprland Lua config probe did not report 'config ok' (status={:?}), falling back to .conf",
@@ -365,6 +380,43 @@ mod tests {
         let hypr_cfg = Config::default();
         let resolved = resolve_greeter_command(&hypr_cfg, &acct, "/tmp");
         assert_eq!(resolved[0], "Hyprland");
+
+        // Exercise non-ok output, spawn failure, missing runtime dir, and missing lua file fallbacks
+        let dir = std::env::temp_dir().join(format!("bdm_probe_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lua_file = dir.join("greeter-hyprland.lua");
+        std::fs::write(&lua_file, "-- stub").unwrap();
+        let lua_str = lua_file.to_string_lossy().into_owned();
+
+        let no_rt_acct = SystemAccount {
+            username: "greeter".into(),
+            uid: 999_999,
+            gid: 999_999,
+        };
+        let fb_non_ok =
+            resolve_greeter_command_with(&hypr_cfg, &no_rt_acct, "/tmp", "false", &lua_str);
+        assert_eq!(fb_non_ok, hypr_cfg.compositor.resolved_command());
+
+        let fb_missing_bin = resolve_greeter_command_with(
+            &hypr_cfg,
+            &no_rt_acct,
+            "/tmp",
+            "/nonexistent-hyprland-bin",
+            &lua_str,
+        );
+        assert_eq!(fb_missing_bin, hypr_cfg.compositor.resolved_command());
+
+        let fb_no_lua = resolve_greeter_command_with(
+            &hypr_cfg,
+            &no_rt_acct,
+            "/tmp",
+            "true",
+            "/nonexistent-greeter-hyprland.lua",
+        );
+        assert_eq!(fb_no_lua, hypr_cfg.compositor.resolved_command());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
