@@ -86,9 +86,13 @@ struct IdleTracker {
 
 impl IdleTracker {
     fn new(now: Instant) -> Self {
+        Self::with_start_hidden(now, false)
+    }
+
+    fn with_start_hidden(now: Instant, start_hidden: bool) -> Self {
         Self {
             last_activity: now,
-            login_hidden: false,
+            login_hidden: start_hidden,
             blacked_out: false,
         }
     }
@@ -556,7 +560,14 @@ fn create_monitor_watcher(
     let move_enter = Rc::clone(&move_fn);
     let act_enter = Rc::clone(&act_fn);
     let mon_enter = mon.clone();
+    let created_at = Instant::now();
     motion.connect_enter(move |_, _, _| {
+        // Wayland fires a synthetic enter event when a fullscreen watcher surface
+        // first maps under a stationary pointer; ignore that initial map event so
+        // start_hidden stays invisible until the user actually moves the mouse.
+        if created_at.elapsed() < Duration::from_millis(500) {
+            return;
+        }
         act_enter(Some(&mon_enter));
         move_enter(&mon_enter);
     });
@@ -831,7 +842,11 @@ fn build_greeter_app(
         let caps_lbl = widgets.caps_lbl;
 
         // Idle auto-hide & DPMS blackout management
-        let idle_tracker = Rc::new(RefCell::new(IdleTracker::new(Instant::now())));
+        let start_hidden = layer_shell_ok && cfg_activate.greeter.start_hidden;
+        let idle_tracker = Rc::new(RefCell::new(IdleTracker::with_start_hidden(
+            Instant::now(),
+            start_hidden,
+        )));
         let blackout_windows: Rc<RefCell<Vec<ApplicationWindow>>> = Rc::new(RefCell::new(Vec::new()));
         let watcher_windows: Rc<RefCell<Vec<ApplicationWindow>>> = Rc::new(RefCell::new(Vec::new()));
 
@@ -920,11 +935,15 @@ fn build_greeter_app(
         login_win.add_controller(key_ctrl);
 
         login_win.set_child(Some(&card));
-        login_win.present();
-        pass_entry.grab_focus();
+        if start_hidden {
+            login_win.set_visible(false);
+        } else {
+            login_win.present();
+            pass_entry.grab_focus();
+        }
 
         // Idle timer:
-        //   1) Hides the login card after `login_hide_timeout_sec` (default 5s) so
+        //   1) Hides the login card after `login_hide_timeout_sec` (default 15s) so
         //      screensavers run unobstructed; touching mouse or keys brings it back
         //      on whichever monitor the pointer is on.
         //   2) Powers off / blacks out monitors after `blackout_timeout_sec` (disabled in --preview).
@@ -972,12 +991,15 @@ fn build_greeter_app(
         // Multi-monitor active-screen & pointer wake tracking:
         // Place transparent pointer watchers on every monitor so moving the mouse
         // wakes a hidden login card and moves it to whichever monitor the pointer is on.
-        if layer_shell_ok && (cfg_activate.greeter.active_monitor_only || login_hide_secs > 0) {
+        if layer_shell_ok
+            && (cfg_activate.greeter.active_monitor_only || login_hide_secs > 0 || start_hidden)
+        {
             let watched: Rc<RefCell<HashSet<String>>> = Rc::new(RefCell::new(HashSet::new()));
             let attach_watchers: Rc<dyn Fn()> = {
                 let app_ref = app.clone();
                 let watched_ref = Rc::clone(&watched);
                 let watchers_store = Rc::clone(&watcher_windows);
+                let tracker_ref = Rc::clone(&idle_tracker);
                 let move_fn = Rc::clone(&move_login_to_monitor);
                 let act_fn = Rc::clone(&note_activity);
                 let esc_fn = Rc::clone(&on_preview_escape);
@@ -998,7 +1020,11 @@ fn build_greeter_app(
                             Rc::clone(&act_fn),
                             Rc::clone(&esc_fn),
                         );
-                        watchers_store.borrow_mut().push(w);
+                        let mut store = watchers_store.borrow_mut();
+                        if store.is_empty() && tracker_ref.borrow().login_hidden {
+                            w.set_keyboard_mode(KeyboardMode::Exclusive);
+                        }
+                        store.push(w);
                     }
                 })
             };
@@ -1155,6 +1181,37 @@ mod tests {
             IdleWake {
                 show_login: true,
                 wake_display: true,
+            }
+        );
+
+        // Start-hidden mode begins invisible, wakes on first input, then hides again after 15s
+        let mut hidden = IdleTracker::with_start_hidden(t0, true);
+        assert_eq!(
+            hidden.check_idle(t0 + Duration::from_secs(20), 15, 600),
+            IdleAction {
+                hide_login: false,
+                blackout_display: false,
+            }
+        );
+        assert_eq!(
+            hidden.note_activity(t0 + Duration::from_secs(21)),
+            IdleWake {
+                show_login: true,
+                wake_display: false,
+            }
+        );
+        assert_eq!(
+            hidden.check_idle(t0 + Duration::from_secs(35), 15, 600),
+            IdleAction {
+                hide_login: false,
+                blackout_display: false,
+            }
+        );
+        assert_eq!(
+            hidden.check_idle(t0 + Duration::from_secs(36), 15, 600),
+            IdleAction {
+                hide_login: true,
+                blackout_display: false,
             }
         );
     }

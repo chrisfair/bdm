@@ -29,10 +29,12 @@ return {
         show_power_buttons = true,
         remember_last_user = true,
         remember_last_session = true,
+        -- Start with the login dialog invisible until a mouse or keyboard event arrives
+        start_hidden = true,
         -- Idle seconds before auto-hiding the login dialog so screensavers show unobstructed
         -- (0 = keep login dialog always visible; moving the mouse or pressing a key wakes it
         -- on whichever monitor the pointer is on)
-        login_hide_timeout_sec = 5,
+        login_hide_timeout_sec = 15,
         -- Idle seconds before blacking out / powering off the display (0 = never)
         blackout_timeout_sec = 600,
         -- "dpms" (power off monitors via compositor DPMS, falls back to blank)

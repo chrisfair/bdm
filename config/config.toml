@@ -28,6 +28,8 @@ show_hostname = true
 show_power_buttons = true
 remember_last_user = true
 remember_last_session = true
+start_hidden = true
+login_hide_timeout_sec = 15
 
 [plugins.wscreensavers]
 # Keep login backgrounds work-friendly (blocks rude gestures, drug themes,
