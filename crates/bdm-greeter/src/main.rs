@@ -85,6 +85,7 @@ struct IdleTracker {
 }
 
 impl IdleTracker {
+    #[cfg(test)]
     fn new(now: Instant) -> Self {
         Self::with_start_hidden(now, false)
     }
@@ -158,14 +159,18 @@ fn hyprland_socket_path() -> Option<String> {
     Some(format!("{runtime}/hypr/{sig}/.socket.sock"))
 }
 
-fn hyprland_ipc_query_at(sock_path: &str, cmd: &str) -> Option<String> {
+fn hyprland_ipc_query_at_timeout(sock_path: &str, cmd: &str, timeout: Duration) -> Option<String> {
     let mut s = UnixStream::connect(sock_path).ok()?;
-    let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
-    let _ = s.set_write_timeout(Some(Duration::from_millis(50)));
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
     s.write_all(cmd.as_bytes()).ok()?;
     let mut buf = String::new();
     s.read_to_string(&mut buf).ok()?;
     Some(buf)
+}
+
+fn hyprland_ipc_query_at(sock_path: &str, cmd: &str) -> Option<String> {
+    hyprland_ipc_query_at_timeout(sock_path, cmd, Duration::from_millis(50))
 }
 
 fn hyprland_ipc_query(cmd: &str) -> Option<String> {
@@ -174,12 +179,22 @@ fn hyprland_ipc_query(cmd: &str) -> Option<String> {
 }
 
 fn hyprland_set_dpms_at(sock_path: &str, on: bool) -> bool {
-    let cmd = if on {
-        "dispatch dpms on"
+    // Hyprland 0.57+ Lua IPC expects `dispatch hl.dsp.dpms("on"|"off")`, while older
+    // Hyprland releases accept `dispatch dpms on|off`. Use a 2s timeout because DRM
+    // DPMS power-off across multiple monitors can take several hundred milliseconds.
+    let (lua_cmd, legacy_cmd) = if on {
+        ("dispatch hl.dsp.dpms(\"on\")", "dispatch dpms on")
     } else {
-        "dispatch dpms off"
+        ("dispatch hl.dsp.dpms(\"off\")", "dispatch dpms off")
     };
-    hyprland_ipc_query_at(sock_path, cmd)
+    let timeout = Duration::from_millis(2000);
+    if hyprland_ipc_query_at_timeout(sock_path, lua_cmd, timeout)
+        .map(|resp| resp.trim().eq_ignore_ascii_case("ok"))
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    hyprland_ipc_query_at_timeout(sock_path, legacy_cmd, timeout)
         .map(|resp| resp.trim().eq_ignore_ascii_case("ok"))
         .unwrap_or(false)
 }
@@ -1256,13 +1271,17 @@ mod tests {
         let listener = UnixListener::bind(&sock_path).unwrap();
 
         let srv = thread::spawn(move || {
-            for _ in 0..3 {
+            // 1) Lua-syntax DPMS off succeeds on first attempt
+            // 2) Lua-syntax DPMS on returns error -> falls back to legacy `dispatch dpms on`
+            // 3) Legacy `dispatch dpms on` succeeds
+            // 4) j/cursorpos query
+            for _ in 0..4 {
                 let (mut conn, _) = listener.accept().unwrap();
                 let mut buf = [0u8; 128];
                 let n = conn.read(&mut buf).unwrap();
                 let cmd = std::str::from_utf8(&buf[..n]).unwrap();
                 let reply = match cmd {
-                    "dispatch dpms off" | "dispatch dpms on" => "ok",
+                    "dispatch hl.dsp.dpms(\"off\")" | "dispatch dpms on" => "ok",
                     "j/cursorpos" => r#"{"x":10,"y":20}"#,
                     _ => "err",
                 };
